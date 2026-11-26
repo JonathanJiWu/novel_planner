@@ -26,6 +26,8 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 ## Built for the messy beginning
 
 - **Start right away**: no account needed. Your work is saved in this browser, and you can sign in whenever you like; everything you wrote comes with you
+- **Write at length**: answer fields grow as you type, and any answer, idea, or note opens in a full-screen editor with a word count
+- **Plan on your phone**: a phone layout with a menu drawer, large type, and finger-sized controls, plus an [Android app](#android-app) that works offline
 - **Capture ideas quickly** in a categorized idea inbox, and re-file them later
 - **Import existing notes** from one or more `.txt` or Markdown files (long files are split into parts)
 - **Keep source material intact** without accidentally turning it into a final decision
@@ -35,13 +37,14 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 - **Watch your progress** as essential decisions become settled (deferring or downgrading a decision removes it from the target)
 - **Export a blueprint** as Markdown or PDF (PDF exports keep Chinese, Japanese, Korean, Cyrillic, and Greek text)
 - **Choose a comfortable look**: Dark mode, Bright mode, or Parchment mode (warm, textured like old sheepskin parchment)
-- **Never lose work silently**: autosave with retries, a warning before closing with unsaved changes, and a conflict prompt when the same project was changed in another tab or device
+- **Never lose work silently**: every keystroke is kept as a draft right away and the project saves moments later (at once when you change pages or leave), with retries, a warning before closing with unsaved changes, recovery of text typed just before a crash, and a conflict prompt when the same project was changed in another tab or device
 
-## Three ways to run it
+## Ways to run it
 
 | | Where projects are stored | Accounts | Use it for |
 |---|---|---|---|
 | [Live demo](https://jonathanjiwu.github.io/novel_planner/) (GitHub Pages) | This browser only (IndexedDB) | Optional local profiles in this browser | Trying the planner |
+| [Android app](#android-app) | This phone only | Optional local profiles on the phone | Planning anywhere, offline |
 | `python web_app.py` | `novel_project.json` on your computer | None (single user) | Personal use on your own machine |
 | `uvicorn app:app` | Your account (SQLite or Supabase); this browser until you sign in | Optional real accounts | Anything shared or used across devices |
 
@@ -116,6 +119,43 @@ Row Level Security limits each user to their own project; the admin page uses th
 
 Never place service-role keys, `AUTH_SECRET`, or SMTP credentials in the browser or commit them to the repository.
 
+## Android app
+
+**[Download the APK](https://github.com/JonathanJiWu/novel_planner/raw/main/releases/novel-architect.apk)** (version 1.1.0, Android 7.0 or later; details and checksum in [`releases/`](releases/README.md)). The website's menu links to it too.
+
+### Install
+
+1. Open the download link on your Android phone and open the downloaded file.
+2. The first time, Android asks you to allow installing apps from that source (your browser or Files app): allow it, go back, and tap **Install**.
+3. The app is not from the Play Store, so Google Play Protect may warn that it doesn't recognize the developer: choose **More details › Install anyway**.
+
+To update, install a newer APK over the old one; your work stays. (Updates must be signed with the same key as the installed app.)
+
+### What it does
+
+- The same planner as the website, laid out for phones: a menu drawer for stages and settings, large type, finger-sized controls, and Android's Back button (it closes the editor, menu, or dialog, steps back through the pages you visited, then leaves the app).
+- Works offline with no account and no server: nothing leaves the phone. Optional profiles (menu › **Profiles**) keep separate projects for people who share a phone.
+- Long writing: answer fields grow as you type, and **⤢ Write in full screen** opens any answer, idea, or the capture box in a full-screen editor above the keyboard.
+- Saving, page by page: each field is stored on the phone the moment you type it, and the project saves within half a second, at once when you change pages, when the app goes to the background, and before Back leaves the app. If Android stops the app before a save finishes, the next start restores what you typed (an older draft never overwrites newer work; it is kept as material to review).
+- **Export writing plan** opens Android's save screen (Downloads, Drive, …); **Print or save as PDF** opens Android's print screen, which offers **Save as PDF**.
+- Your work lives in the app's storage: uninstalling the app or clearing its storage deletes it, so export your plan regularly.
+
+### Build it yourself
+
+The app is a [Capacitor](https://capacitorjs.com/) wrapper around `web/`, so it runs the same code as the website. You need Node 22, JDK 21, and the Android SDK (platform 36).
+
+```bash
+npm ci
+npm run android:sync                    # copy web/ into android/
+cd android && ./gradlew assembleDebug   # android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+For a signed release, copy [`android/keystore.properties.example`](android/keystore.properties.example) to `android/keystore.properties` (git-ignored) and fill it in, or set `NOVEL_ARCHITECT_KEYSTORE`, `NOVEL_ARCHITECT_KEYSTORE_PASSWORD`, `NOVEL_ARCHITECT_KEY_ALIAS`, and `NOVEL_ARCHITECT_KEY_PASSWORD`; then run `./gradlew assembleRelease`. Keep the keystore and its password safe and out of the repository: Android only installs an update over the app if it is signed with the same key.
+
+[`android.yml`](.github/workflows/android.yml) builds and lints the app for every change to `web/` or `android/` and uploads the debug APK as an artifact. To have it build a signed release APK as well, add the repository secrets `NOVEL_ARCHITECT_KEYSTORE_BASE64` (the keystore file, base64-encoded) and `NOVEL_ARCHITECT_KEYSTORE_PASSWORD`.
+
+The native pieces are small: [`NovelArchitectPlugin.java`](android/app/src/main/java/io/github/jonathanjiwu/novelarchitect/NovelArchitectPlugin.java) saves exported files, prints, and colors the system bars; `@capacitor/app` provides the Back button and pause events. `npm run android:assets` regenerates the launcher icons and splash screen from the mark in `web/favicon.svg`.
+
 ## Generate a plan from the command line
 
 ```bash
@@ -136,6 +176,8 @@ npm test                            # browser-logic unit tests + end-to-end jour
 
 The end-to-end suite starts real servers (local, account-based, and the static Pages build) and drives Chromium through the main journeys: autosave and reload, imports, conflicts between tabs, sign-in and sign-out, expired sessions, administration, exports, themes, and the phone layout. Set `PYTHON` if your Python interpreter is not `python3`.
 
+`tests/e2e/mobile.test.mjs` runs the static build (the files the Android app packages) on emulated phones (Pixel 7 and a 360 × 640 screen): text sizes and touch targets on every page, the menu drawer, long answers and the full-screen editor, saving on page changes and when the app is hidden, recovery after the renderer is killed mid-save, and a full close-and-reopen with a persistent browser profile. With Capacitor's bridge simulated in the page, it also checks the Android Back button, pause saving, export through the save screen, and printing.
+
 `tests/test_supabase_schema.py` applies the Supabase schema to a real PostgreSQL database when `NOVEL_PLANNER_TEST_POSTGRES_DSN` is set (CI provides one).
 
 ## Project structure
@@ -149,6 +191,8 @@ The end-to-end suite starts real servers (local, account-based, and the static P
 - [`auth.py`](auth.py), [`auth_store.py`](auth_store.py): sessions, built-in accounts, migrations
 - [`store.py`](store.py): project storage (SQLite or Supabase)
 - [`manage.py`](manage.py): operator commands
-- [`web/`](web/): browser application (`app.js`, `planner-logic.js`, `styles.css`) and static data
+- [`web/`](web/): browser application (`app.js`, `planner-logic.js`, `styles.css`) and static data; also the Android app's content
+- [`android/`](android/), [`capacitor.config.json`](capacitor.config.json): the Android app (Capacitor project); [`releases/`](releases/): the built APK
+- [`scripts/android-assets.mjs`](scripts/android-assets.mjs): generates the Android icons and splash screen
 - [`fonts/`](fonts/): DejaVu Sans for PDF exports (see `fonts/LICENSE-DejaVu.txt`)
 - [`tests/`](tests/): Python tests; [`tests/js/`](tests/js/) and [`tests/e2e/`](tests/e2e/): browser tests

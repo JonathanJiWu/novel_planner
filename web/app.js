@@ -7,7 +7,8 @@
  *   local     web_app.py: one project in a JSON file, no accounts
  *   builtin   app.py with its own accounts (SQLite)
  *   supabase  app.py with Supabase Auth and Postgres
- *   indexeddb static hosting (GitHub Pages): profiles and projects stay in this browser
+ *   indexeddb static hosting (GitHub Pages) and the Android app: profiles and
+ *             projects stay in this browser (or on the device)
  *
  * Signing in is optional in every mode: visitors plan right away with their
  * project kept in this browser, and sign-in is offered as they work.
@@ -34,6 +35,9 @@ const AUTH_COPY = Object.freeze({
   indexeddb: "Profiles keep separate projects for different people using this browser. This public demo has no server: "
     + "profiles and projects stay in this browser only, don't sync to other devices, and are deleted if this site's data "
     + "is cleared, so export your plan regularly. Anything you wrote before signing in comes with you.",
+  native: "Profiles keep separate projects for different people who use this device. Profiles and projects stay on this "
+    + "device: they don't sync anywhere and are removed if the app is uninstalled or its data is cleared, so export your "
+    + "plan regularly. Anything you wrote before choosing a profile comes with you.",
 });
 const PROMPT_COPY = Object.freeze({
   account: "Your work is saved in this browser. Sign in or create an account to keep it with your account and open it on any device.",
@@ -44,6 +48,28 @@ const PROMPT_DISMISS_DAYS = 14;
 const GUEST_OWNER = "guest";
 const SAVE_DELAY = 400;
 const MAX_RETRY_DELAY = 30000;
+const THEME_COLORS = Object.freeze({ dark: "#080909", light: "#fafaf7", paper: "#e6d0a5" });
+const HISTORY_LIMIT = 50;
+const DRAFT_DATABASE = "novel-architect-drafts";
+
+/*
+ * The Android app (Capacitor) runs this same page from files packaged inside
+ * the app, with no server. Its native features are reached through
+ * window.Capacitor.Plugins: App (back button, lifecycle) and NovelArchitect
+ * (saving files, printing, and system bar colors; see
+ * android/app/src/main/java/io/github/jonathanjiwu/novelarchitect/NovelArchitectPlugin.java).
+ */
+const Native = (() => {
+  const capacitor = window.Capacitor;
+  const isNative = Boolean(capacitor && typeof capacitor.isNativePlatform === "function" && capacitor.isNativePlatform());
+  const plugin = (name) => (isNative && capacitor.Plugins && capacitor.Plugins[name]) || null;
+  return Object.freeze({ isNative, app: plugin("App"), shell: plugin("NovelArchitect") });
+})();
+const HERE = Native.isNative ? "this device" : "this browser";
+// Phones and touch-first screens use the phone layout (styles.css uses the same query).
+const phoneLayout = window.matchMedia("(max-width: 780px), (pointer: coarse)");
+// Writing fields grow with their text through CSS where supported (see styles.css).
+const AUTO_SIZING = Boolean(window.CSS && typeof window.CSS.supports === "function" && window.CSS.supports("field-sizing", "content"));
 
 const state = Logic.emptyProject();
 let questionBank = [];
@@ -51,6 +77,8 @@ let stages = [];
 let activeStage = -1;
 let appLoaded = false;
 let toastTimer;
+const pageHistory = []; // pages to return to with Back: { page, scrollTop }
+let returningToPage = false;
 
 const session = {
   mode: "local",
@@ -124,7 +152,21 @@ function setStatus(message, tone = "ok") {
 }
 
 function savedLabel() {
-  return ["guest", "profile", "memory"].includes(session.target) ? "Saved in this browser" : "All changes saved";
+  if (!["guest", "profile", "memory"].includes(session.target)) return "All changes saved";
+  return Native.isNative ? "Saved on this device" : "Saved in this browser";
+}
+
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/* Fallback for engines without CSS field-sizing: grow a writing field to fit its text. */
+function fitTextarea(textarea) {
+  if (AUTO_SIZING || !textarea || !textarea.isConnected) return;
+  const scrollTop = window.scrollY;
+  textarea.style.height = "auto";
+  textarea.style.height = `${textarea.scrollHeight + 2}px`;
+  if (window.scrollY !== scrollTop) window.scrollTo(0, scrollTop);
 }
 
 function option(value, label) {
@@ -265,6 +307,7 @@ async function saveProject({ force = false } = {}) {
   }
 
   const version = sync.editVersion;
+  const draftValues = snapshotDraftValues();
   setStatus("Saving…", "pending");
   sync.inFlight = persist(payload);
   let result;
@@ -278,6 +321,7 @@ async function saveProject({ force = false } = {}) {
     state.revision = result.project.revision;
     state.saved_at = result.project.saved_at;
     sync.retryDelay = 0;
+    settleDrafts(draftValues, state.revision);
     if (sync.editVersion === version) {
       sync.dirty = false;
       setStatus(savedLabel());
@@ -315,6 +359,13 @@ async function saveProject({ force = false } = {}) {
   return false;
 }
 
+/* Save now instead of after the usual short pause: on page changes and when the app goes to the background. */
+function flushPendingSave() {
+  if (!appLoaded || sync.blocked) return Promise.resolve(false);
+  if (!sync.dirty && !sync.inFlight) return Promise.resolve(true);
+  return saveProject();
+}
+
 function blockSaving(kind, message) {
   sync.blocked = { kind, message };
   setStatus("Not saved — see message", "error");
@@ -347,9 +398,256 @@ function resolveConflict(keepMine) {
   }
   replaceProject(serverProject);
   sync.dirty = false;
+  discardDrafts();
   renderAll();
   setStatus(savedLabel());
   toast("Loaded the saved version of the project.");
+}
+
+// ---------------------------------------------------------------------------
+// Draft journal. Each keystroke in a writing field (an answer, the project
+// name, an idea, the capture box) is stored at once, field by field, in a
+// small IndexedDB database of its own; the full project save follows a moment
+// later. If the app is closed or stopped in between, the next start restores
+// those drafts. A draft remembers the project revision it was typed on, so it
+// never overwrites a newer save made in another tab or on another device.
+// ---------------------------------------------------------------------------
+
+const drafts = {
+  database: null, // Promise<IDBDatabase> while open
+  unavailable: false,
+  pending: new Map(), // key -> { key, owner, field, value, baseRevision, updatedAt }
+  queued: new Map(), // key -> record to store, or null to delete
+  writing: false,
+  clearAfterSave: new Set(),
+};
+
+function draftOwner() {
+  switch (session.target) {
+    case "guest":
+    case "memory":
+      return GUEST_OWNER;
+    case "local":
+      return "local";
+    case "profile":
+      return session.staticUser ? `profile:${session.staticUser.id}` : null;
+    default:
+      return session.user && session.user.id ? `account:${session.user.id}` : null;
+  }
+}
+
+function draftKey(owner, field) {
+  return `${owner}|${field}`;
+}
+
+function openDraftDatabase() {
+  if (!drafts.database) {
+    drafts.database = new Promise((resolve, reject) => {
+      const request = window.indexedDB.open(DRAFT_DATABASE, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("drafts", { keyPath: "key" });
+      request.onsuccess = () => {
+        const database = request.result;
+        database.onversionchange = () => {
+          database.close();
+          drafts.database = null;
+        };
+        database.onclose = () => {
+          drafts.database = null;
+        };
+        resolve(database);
+      };
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error("The drafts database is blocked by another tab."));
+    }).catch((error) => {
+      drafts.database = null;
+      throw error;
+    });
+  }
+  return drafts.database;
+}
+
+function queueDraftWrite(key, record) {
+  if (drafts.unavailable) return;
+  drafts.queued.set(key, record);
+  if (!drafts.writing) writeQueuedDrafts();
+}
+
+async function writeQueuedDrafts() {
+  drafts.writing = true;
+  try {
+    while (drafts.queued.size) {
+      const database = await openDraftDatabase();
+      const batch = Array.from(drafts.queued);
+      drafts.queued.clear();
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction("drafts", "readwrite");
+        const store = transaction.objectStore("drafts");
+        batch.forEach(([key, record]) => (record ? store.put(record) : store.delete(key)));
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
+    }
+  } catch (error) {
+    // Drafts are a safety net; the regular project save does not depend on them.
+    console.error(error);
+    if (!window.indexedDB) drafts.unavailable = true;
+  } finally {
+    drafts.writing = false;
+  }
+}
+
+async function readDrafts(owner) {
+  if (drafts.unavailable) return [];
+  const database = await openDraftDatabase();
+  return new Promise((resolve, reject) => {
+    const request = database.transaction("drafts", "readonly").objectStore("drafts").getAll();
+    request.onsuccess = () => resolve(request.result.filter((record) => record && record.owner === owner));
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/* Store what was just typed in `field` ("title", "answer:<id>", or "idea:<id>"). */
+function journal(field, value) {
+  const owner = draftOwner();
+  if (!owner) return;
+  const key = draftKey(owner, field);
+  const record = { key, owner, field, value: String(value), baseRevision: state.revision, updatedAt: Date.now() };
+  drafts.pending.set(key, record);
+  queueDraftWrite(key, record);
+}
+
+function dropDraft(field) {
+  const owner = draftOwner();
+  if (!owner) return;
+  const key = draftKey(owner, field);
+  drafts.pending.delete(key);
+  queueDraftWrite(key, null);
+}
+
+/* The capture box is not part of the project until an idea is saved, so its draft is kept on its own. */
+function journalCapture() {
+  const owner = draftOwner();
+  if (!owner) return;
+  const key = draftKey(owner, "capture");
+  const value = $("#idea-text").value;
+  queueDraftWrite(key, value ? { key, owner, field: "capture", value, baseRevision: 0, updatedAt: Date.now() } : null);
+}
+
+function discardDrafts() {
+  const owner = draftOwner();
+  drafts.pending.forEach((record, key) => {
+    if (record.owner !== owner) return;
+    drafts.pending.delete(key);
+    queueDraftWrite(key, null);
+  });
+}
+
+/* What each pending draft's field holds in the payload about to be saved. */
+function snapshotDraftValues() {
+  const owner = draftOwner();
+  const values = new Map();
+  drafts.pending.forEach((record, key) => {
+    if (record.owner === owner) values.set(key, Logic.draftFieldValue(state, record.field));
+  });
+  return values;
+}
+
+/* After a save: forget drafts it included; the others now build on the new revision. */
+function settleDrafts(savedValues, revision) {
+  const owner = draftOwner();
+  drafts.pending.forEach((record, key) => {
+    if (record.owner !== owner) return;
+    if (savedValues.has(key) && (savedValues.get(key) === record.value || savedValues.get(key) === undefined)) {
+      drafts.pending.delete(key);
+      queueDraftWrite(key, null);
+    } else if (record.baseRevision !== revision) {
+      record.baseRevision = revision;
+      queueDraftWrite(key, record);
+    }
+  });
+  drafts.clearAfterSave.forEach((key) => queueDraftWrite(key, null));
+  drafts.clearAfterSave.clear();
+}
+
+function draftLabel(field) {
+  if (field === "title") return "project name";
+  if (field.startsWith("answer:")) {
+    const question = questionById(field.slice("answer:".length));
+    return question ? excerpt(question.prompt, 120) : "planning answer";
+  }
+  return "idea";
+}
+
+/* A draft that predates a newer save is kept as material to review, never dropped. */
+function keepDraftForReview(record) {
+  const text = String(record.value || "");
+  if (state.materials.length >= LIMITS.items || text.length > LIMITS.material) return false;
+  state.materials.unshift({
+    id: newId(),
+    text,
+    category: "Unsorted",
+    status: "tentative",
+    source: `Recovered unsaved text: ${draftLabel(record.field)}`.slice(0, 200),
+  });
+  return true;
+}
+
+/* At start-up: bring back what was typed but not saved when the app last closed. */
+async function recoverDrafts() {
+  const owner = draftOwner();
+  if (!owner) return;
+  let records;
+  try {
+    records = await readDrafts(owner);
+  } catch (error) {
+    console.error(error);
+    return;
+  }
+  const capture = records.find((record) => record.field === "capture");
+  const box = $("#idea-text");
+  if (capture && capture.value && box.value !== capture.value) {
+    box.value = box.value ? `${box.value}\n\n${capture.value}` : String(capture.value);
+    fitTextarea(box);
+  }
+  const outcome = Logic.reconcileDrafts(state, records, questionBank.map((question) => question.question_id));
+  outcome.discard.forEach((record) => queueDraftWrite(record.key, null));
+  outcome.applied.forEach((record) => drafts.pending.set(record.key, { ...record, value: String(record.value) }));
+  let kept = 0;
+  outcome.review.forEach((record) => {
+    if (keepDraftForReview(record)) {
+      drafts.clearAfterSave.add(record.key);
+      kept += 1;
+    }
+  });
+  if (!outcome.applied.length && !kept) return;
+  markDirty();
+  renderAll();
+  const parts = [];
+  if (outcome.applied.length) parts.push(`Restored ${plural(outcome.applied.length, "unsaved change")} from when the app last closed.`);
+  if (kept) parts.push(`${plural(kept, "older unsaved draft")} ${kept === 1 ? "was" : "were"} kept as material to review in the project overview.`);
+  toast(parts.join(" "));
+}
+
+/* After signing in, an idea still being typed in the capture box stays with the person now signed in. */
+async function releaseGuestCapture() {
+  if (draftOwner() === GUEST_OWNER || drafts.unavailable) return;
+  let records = [];
+  try {
+    records = await readDrafts(GUEST_OWNER);
+  } catch (error) {
+    console.error(error);
+    return;
+  }
+  const capture = records.find((record) => record.field === "capture");
+  if (!capture) return;
+  const box = $("#idea-text");
+  if (capture.value && !box.value.includes(capture.value)) {
+    box.value = box.value ? `${box.value}\n\n${capture.value}` : String(capture.value);
+    fitTextarea(box);
+  }
+  journalCapture();
+  queueDraftWrite(capture.key, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +659,17 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme;
   $("#theme-select").value = theme;
   writeStorage(STORAGE_KEYS.theme, theme);
+  applySystemColors(theme);
+}
+
+/* Match the browser's address bar and Android's status and navigation bar icons to the theme. */
+function applySystemColors(theme) {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = THEME_COLORS[theme] || THEME_COLORS.dark;
+  if (Native.shell) {
+    Promise.resolve(Native.shell.setAppearance({ dark: theme === "dark", color: THEME_COLORS[theme] || THEME_COLORS.dark }))
+      .catch((error) => console.error(error));
+  }
 }
 
 function renderNavigation() {
@@ -370,7 +679,10 @@ function renderNavigation() {
   inbox.type = "button";
   inbox.className = `nav-item ${activeStage === -1 ? "active" : ""}`;
   inbox.innerHTML = '<span class="nav-number">✳</span><span>Idea inbox</span>';
-  inbox.addEventListener("click", showInbox);
+  inbox.addEventListener("click", () => {
+    closeDrawer();
+    showInbox();
+  });
   nav.append(inbox);
 
   stages.forEach((stage, index) => {
@@ -380,7 +692,10 @@ function renderNavigation() {
     button.className = `nav-item ${activeStage === index ? "active" : ""} ${complete ? "done" : ""}`;
     button.innerHTML = `<span class="nav-number">${complete ? "✓" : String(index + 1).padStart(2, "0")}</span><span>${escapeHtml(stage.label)}</span>`;
     if (complete) button.setAttribute("aria-label", `${stage.label} (essential decisions settled)`);
-    button.addEventListener("click", () => showStage(index));
+    button.addEventListener("click", () => {
+      closeDrawer();
+      showStage(index);
+    });
     nav.append(button);
   });
   $("#overview-button").classList.toggle("active", activeStage === -2);
@@ -419,7 +734,13 @@ function renderIdeas() {
       idea.category = category.value;
       markDirty();
     });
-    meta.append(category);
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "idea-edit";
+    edit.textContent = "Edit";
+    edit.setAttribute("aria-label", "Edit idea");
+    edit.addEventListener("click", () => openIdeaEditor(idea));
+    meta.append(category, edit);
     content.append(text, meta);
     const remove = document.createElement("button");
     remove.type = "button";
@@ -428,6 +749,7 @@ function renderIdeas() {
     remove.textContent = "×";
     remove.addEventListener("click", () => {
       state.ideas = state.ideas.filter((item) => item.id !== idea.id);
+      dropDraft(`idea:${idea.id}`);
       renderIdeas();
       markDirty();
     });
@@ -500,12 +822,17 @@ function renderOverview() {
     text.textContent = entry.text;
     card.append(heading, meta, text);
     if (entry.type === "answers") {
-      const edit = document.createElement("button");
+      const actions = element("div", "overview-actions");
+      const open = element("button", "secondary-button", "Open in planner");
+      open.type = "button";
+      open.addEventListener("click", () => openQuestion(entry.questionId));
+      const question = questionById(entry.questionId);
+      const edit = element("button", "secondary-button", "Edit here");
       edit.type = "button";
-      edit.className = "secondary-button";
-      edit.textContent = "Open in planner";
-      edit.addEventListener("click", () => openQuestion(entry.questionId));
-      card.append(edit);
+      edit.disabled = !question || Logic.blockedDependencies(question, state.answers).length > 0;
+      edit.addEventListener("click", () => openAnswerEditor(question));
+      actions.append(open, edit);
+      card.append(actions);
     }
     if (entry.type === "materials") {
       const material = state.materials.find((item) => item.id === entry.id);
@@ -553,21 +880,45 @@ function setActiveSection(id) {
   });
 }
 
-function showInbox() {
+/*
+ * Pages are numbered like activeStage: stages 0 and up, -1 the idea inbox,
+ * -2 the project overview, -3 database administration. Leaving a page saves
+ * right away and remembers it, so Android's Back button can return to it.
+ */
+function leavePage(next) {
+  if (!appLoaded || next === activeStage) return;
+  flushPendingSave();
+  if (returningToPage) return;
+  pageHistory.push({ page: activeStage, scrollTop: window.scrollY });
+  if (pageHistory.length > HISTORY_LIMIT) pageHistory.shift();
+}
+
+/* A new page starts at the top; returning to a page restores where it was read. */
+function settleScroll(changed, { scrollTop } = {}) {
+  if (Number.isFinite(scrollTop)) window.scrollTo(0, scrollTop);
+  else if (changed) window.scrollTo(0, 0);
+}
+
+function showInbox(options = {}) {
+  const changed = activeStage !== -1;
+  leavePage(-1);
   activeStage = -1;
   setActiveSection("idea-inbox");
   $("#current-breadcrumb").textContent = "IDEA INBOX";
   renderNavigation();
+  settleScroll(changed, options);
 }
 
-function showOverview({ focusReadiness = false } = {}) {
+function showOverview({ focusReadiness = false, scrollTop } = {}) {
+  const changed = activeStage !== -2;
+  leavePage(-2);
   activeStage = -2;
   setActiveSection("overview-page");
   $("#current-breadcrumb").textContent = "PROJECT OVERVIEW";
   renderOverview();
   renderNavigation();
   if (focusReadiness) $("#readiness").scrollIntoView({ block: "start" });
-  else window.scrollTo({ top: 0, behavior: "smooth" });
+  else settleScroll(changed, { scrollTop });
 }
 
 function excerpt(text, length = 220) {
@@ -635,8 +986,10 @@ function answerHelp(question) {
   return details;
 }
 
-function showStage(index, focusQuestionId) {
+function showStage(index, focusQuestionId, options = {}) {
   if (index < 0 || index >= stages.length) return;
+  const changed = activeStage !== index;
+  leavePage(index);
   activeStage = index;
   const stage = stages[index];
   setActiveSection("question-page");
@@ -732,21 +1085,21 @@ function showStage(index, focusQuestionId) {
     textarea.placeholder = "Capture your thoughts…";
     textarea.setAttribute("aria-label", question.prompt);
     textarea.addEventListener("input", () => {
-      state.answers[question.question_id] = textarea.value;
-      const saved = state.question_states[question.question_id];
-      if (saved && saved.certainty === "settled") {
-        // Editing a settled answer reopens it for review.
-        saved.certainty = "provisional";
-        decision.value = "provisional";
-      }
-      markDirty();
-      renderProgress();
+      updateAnswer(question, textarea.value);
+      decision.value = Logic.effectiveState(question, state.question_states).certainty;
+      fitTextarea(textarea);
     });
 
     const context = questionContext(question, promptsById);
     card.append(heading, description);
     if (context) card.append(context);
     card.append(controls, statusHelp, textarea);
+    const tools = element("div", "answer-tools");
+    const expand = element("button", "text-button expand-answer", "⤢ Write in full screen");
+    expand.type = "button";
+    expand.disabled = blocked;
+    expand.addEventListener("click", () => openAnswerEditor(question, { textarea, decision }));
+    tools.append(expand);
     if (question.template) {
       const worksheet = element("button", "text-button worksheet-button", "Insert worksheet");
       worksheet.type = "button";
@@ -757,8 +1110,9 @@ function showStage(index, focusQuestionId) {
         textarea.dispatchEvent(new Event("input"));
         textarea.focus();
       });
-      card.append(worksheet);
+      tools.append(worksheet);
     }
+    card.append(tools);
     if (blocked) {
       card.append(element("p", "question-dependencies", "Answer the prerequisite questions before developing this decision."));
     }
@@ -775,12 +1129,24 @@ function showStage(index, focusQuestionId) {
   $("#previous-stage").style.visibility = index === 0 ? "hidden" : "visible";
   $("#next-stage").textContent = last ? "Back to idea inbox" : "Next section →";
   renderNavigation();
+  if (!AUTO_SIZING) container.querySelectorAll("textarea").forEach(fitTextarea);
   if (focusTarget) {
     focusTarget.card.scrollIntoView({ block: "center" });
-    if (!focusTarget.textarea.disabled) focusTarget.textarea.focus({ preventScroll: true });
+    // On phones, focusing would raise the keyboard over the question; tapping the field does that.
+    if (!focusTarget.textarea.disabled && !phoneLayout.matches) focusTarget.textarea.focus({ preventScroll: true });
   } else {
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    settleScroll(changed, options);
   }
+}
+
+/* Typing an answer: store it, journal it, and reopen it for review if it was settled. */
+function updateAnswer(question, value) {
+  state.answers[question.question_id] = value;
+  const saved = state.question_states[question.question_id];
+  if (saved && saved.certainty === "settled") saved.certainty = "provisional";
+  journal(`answer:${question.question_id}`, value);
+  markDirty();
+  renderProgress();
 }
 
 /* The response categories from readme.txt §5 and the decision states, explained once per stage page. */
@@ -869,6 +1235,212 @@ function renderAll() {
 }
 
 // ---------------------------------------------------------------------------
+// Phone layout: the menu drawer, Back navigation, and the full-screen editor
+// ---------------------------------------------------------------------------
+
+function isDrawerOpen() {
+  return document.body.classList.contains("drawer-open");
+}
+
+function openDrawer() {
+  if (!phoneLayout.matches || isDrawerOpen()) return;
+  document.body.classList.add("drawer-open");
+  $("#menu-button").setAttribute("aria-expanded", "true");
+  $(".main-content").inert = true;
+  const current = document.querySelector("#sidebar .nav-item.active") || $("#drawer-close");
+  current.focus({ preventScroll: true });
+  current.scrollIntoView({ block: "nearest" });
+}
+
+function closeDrawer({ returnFocus = false } = {}) {
+  if (!isDrawerOpen()) return;
+  document.body.classList.remove("drawer-open");
+  $("#menu-button").setAttribute("aria-expanded", "false");
+  $(".main-content").inert = false;
+  if (returnFocus) $("#menu-button").focus();
+}
+
+function pageAvailable(page) {
+  if (page >= 0) return page < stages.length;
+  if (page === -3) return !$("#admin-button").hidden;
+  return true;
+}
+
+function returnToPage(page, options = {}) {
+  returningToPage = true;
+  try {
+    if (page >= 0) showStage(page, undefined, options);
+    else if (page === -2) showOverview(options);
+    else if (page === -3) showAdmin();
+    else showInbox(options);
+  } finally {
+    returningToPage = false;
+  }
+}
+
+/* Back closes what is open, then returns to earlier pages. Returns false on the first page. */
+function goBack() {
+  if ($("#editor-dialog").open) {
+    closeEditor();
+    return true;
+  }
+  if ($("#auth-dialog").open) {
+    hideAuthPage();
+    return true;
+  }
+  if (isDrawerOpen()) {
+    closeDrawer();
+    return true;
+  }
+  if (!appLoaded) return false;
+  while (pageHistory.length) {
+    const entry = pageHistory.pop();
+    if (entry.page === activeStage || !pageAvailable(entry.page)) continue;
+    returnToPage(entry.page, { scrollTop: entry.scrollTop });
+    return true;
+  }
+  if (activeStage !== -1) {
+    returnToPage(-1);
+    return true;
+  }
+  return false;
+}
+
+/* Android's Back button. On the first page it leaves the app like Home does, after saving. */
+async function handleNativeBack() {
+  if (goBack()) return;
+  await flushPendingSave();
+  try {
+    await Native.app.minimizeApp();
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+const editor = { active: false, onInput: null, onClose: null, returnFocus: null };
+
+function setEditorNote(message, failed = false) {
+  const note = $("#editor-note");
+  note.textContent = message;
+  note.classList.toggle("error", failed);
+}
+
+function updateEditorCount() {
+  const textarea = $("#editor-text");
+  const words = (textarea.value.match(/\S+/g) || []).length;
+  const left = textarea.maxLength - textarea.value.length;
+  let label = `${words.toLocaleString()} word${words === 1 ? "" : "s"}`;
+  if (left < textarea.maxLength * 0.1) label += ` · ${left.toLocaleString()} characters left`;
+  $("#editor-count").textContent = label;
+}
+
+/* A full-screen editor for long writing; changes apply as they are typed. */
+function openEditor({ kicker = "", title = "", value = "", maxLength = LIMITS.answer, placeholder = "", onInput, onClose }) {
+  const dialog = $("#editor-dialog");
+  const textarea = $("#editor-text");
+  finishEditing();
+  editor.active = true;
+  editor.onInput = onInput || null;
+  editor.onClose = onClose || null;
+  editor.returnFocus = document.activeElement;
+  $("#editor-kicker").textContent = kicker;
+  $("#editor-title").textContent = title;
+  textarea.maxLength = maxLength;
+  textarea.placeholder = placeholder;
+  textarea.value = value;
+  setEditorNote("");
+  updateEditorCount();
+  closeDrawer();
+  if (!dialog.open) dialog.showModal();
+  textarea.focus();
+  // Writing usually continues at the end.
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  textarea.scrollTop = textarea.scrollHeight;
+}
+
+function onEditorInput() {
+  if (editor.onInput) editor.onInput($("#editor-text").value);
+  updateEditorCount();
+}
+
+function closeEditor() {
+  const dialog = $("#editor-dialog");
+  if (dialog.open) dialog.close();
+  // The dialog's close event arrives a moment later; update the page right away.
+  finishEditing();
+}
+
+/* Runs once per editing session: on Done, Back, or Escape (the dialog's close event). */
+function finishEditing() {
+  if (!editor.active) return;
+  const done = editor.onClose;
+  const focus = editor.returnFocus;
+  editor.active = false;
+  editor.onInput = null;
+  editor.onClose = null;
+  editor.returnFocus = null;
+  if (done) done();
+  // Return to the button that opened the editor (not a text field, which would raise the keyboard).
+  if (focus && focus.isConnected && focus.tagName === "BUTTON") focus.focus({ preventScroll: true });
+}
+
+function openAnswerEditor(question, view = {}) {
+  if (!question) return;
+  openEditor({
+    kicker: question.section,
+    title: question.prompt,
+    value: state.answers[question.question_id] || "",
+    maxLength: LIMITS.answer,
+    placeholder: "Capture your thoughts…",
+    onInput: (value) => {
+      updateAnswer(question, value);
+      if (view.textarea) view.textarea.value = value;
+      if (view.decision) view.decision.value = Logic.effectiveState(question, state.question_states).certainty;
+    },
+    onClose: () => {
+      if (view.textarea) fitTextarea(view.textarea);
+      if (activeStage === -2) renderOverview();
+    },
+  });
+}
+
+function openIdeaEditor(idea) {
+  openEditor({
+    kicker: `Idea · ${idea.category}`,
+    title: "Edit idea",
+    value: idea.text,
+    maxLength: LIMITS.idea,
+    onInput: (value) => {
+      if (!value.trim()) {
+        setEditorNote("An idea can’t be empty. To remove it, use × on the idea shelf.", true);
+        return;
+      }
+      setEditorNote("");
+      idea.text = value;
+      journal(`idea:${idea.id}`, value);
+      markDirty();
+    },
+    onClose: renderIdeas,
+  });
+}
+
+function openCaptureEditor() {
+  const box = $("#idea-text");
+  openEditor({
+    kicker: "Idea inbox",
+    title: "What’s on your mind?",
+    value: box.value,
+    maxLength: box.maxLength > 0 ? box.maxLength : LIMITS.material,
+    placeholder: box.placeholder,
+    onInput: (value) => {
+      box.value = value;
+      journalCapture();
+    },
+    onClose: () => fitTextarea(box),
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Ideas and imported material
 // ---------------------------------------------------------------------------
 
@@ -890,6 +1462,8 @@ function addIdea() {
   }
   state.ideas.unshift({ id: newId(), text, category: $("#idea-category").value });
   textarea.value = "";
+  journalCapture();
+  fitTextarea(textarea);
   renderIdeas();
   markDirty();
   toast("Idea added to your shelf.");
@@ -972,13 +1546,14 @@ async function exportPlan(kind) {
   }
   if (session.mode === "indexeddb") {
     if (kind === "pdf") {
-      renderPrintView();
-      document.body.classList.add("printing-plan");
-      window.addEventListener("afterprint", () => document.body.classList.remove("printing-plan"), { once: true });
-      window.print();
+      await printPlan();
       return;
     }
     const markdown = Logic.buildMarkdown(state, questionBank, stages);
+    if (Native.shell) {
+      await saveFileOnDevice("novel-writing-plan.md", "text/markdown", markdown);
+      return;
+    }
     downloadBlob(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), "novel-writing-plan.md");
     maybeOfferSignIn();
     return;
@@ -994,6 +1569,36 @@ async function exportPlan(kind) {
   }
   downloadBlob(await response.blob(), kind === "pdf" ? "novel-writing-plan.pdf" : "novel-writing-plan.md");
   maybeOfferSignIn();
+}
+
+/* "Print or save as PDF": the browser's print dialog, or Android's (which offers Save as PDF). */
+async function printPlan() {
+  renderPrintView();
+  document.body.classList.add("printing-plan");
+  if (Native.shell) {
+    try {
+      await Native.shell.print({ name: `${Logic.normalizeTitle(state.title)} — writing plan` });
+    } catch (error) {
+      console.error(error);
+      toast("Printing is not available on this device. Export the writing plan instead.");
+    } finally {
+      document.body.classList.remove("printing-plan");
+    }
+    return;
+  }
+  window.addEventListener("afterprint", () => document.body.classList.remove("printing-plan"), { once: true });
+  window.print();
+}
+
+/* Android: let the writer choose where to save the file (Downloads, Drive, …). */
+async function saveFileOnDevice(fileName, mimeType, text) {
+  try {
+    const result = await Native.shell.saveText({ fileName, mimeType, text });
+    toast(result && result.saved ? "Your writing plan was saved." : "Export cancelled.");
+  } catch (error) {
+    console.error(error);
+    toast("The file could not be saved. Try again, or choose another location.");
+  }
 }
 
 function renderPrintView() {
@@ -1140,6 +1745,20 @@ function renderAccountControls() {
   $("#magic-link").hidden = !passwordless;
   document.querySelector(".oauth-actions").hidden = !passwordless;
   if (signedIn || !accountsEnabled()) $("#account-prompt").hidden = true;
+  document.querySelector(".drawer-account").hidden = !accountsEnabled();
+  $("#drawer-login").hidden = !accountsEnabled() || signedIn;
+  $("#drawer-sign-out").hidden = !signedIn;
+  $("#drawer-account-label").textContent = accountLabel();
+}
+
+function accountLabel() {
+  if (isSignedIn()) {
+    const email = (session.user && session.user.email) || "";
+    return session.target === "profile" ? `Profile: ${email}` : `Signed in as ${email}`;
+  }
+  if (session.target === "expired") return "Signed out. Sign in again to keep saving to your account.";
+  if (session.target === "memory") return `Not signed in. ${Native.isNative ? "This device" : "This browser"} is blocking storage.`;
+  return Native.isNative ? "No profile. Your work is saved on this device." : "Not signed in. Your work is saved in this browser.";
 }
 
 function setAuthMessage(message, failed = false) {
@@ -1154,8 +1773,9 @@ function showAuthPage(message, { error = false, reason = "signin" } = {}) {
   authReason = reason;
   const dialog = $("#auth-dialog");
   const browserOnly = session.mode === "indexeddb";
-  $("#auth-title").textContent = browserOnly ? "Use a profile in this browser" : "Sign in to save your project";
-  $("#auth-intro").textContent = browserOnly ? AUTH_COPY.indexeddb : AUTH_COPY.account;
+  const profileTitle = Native.isNative ? "Use a profile on this device" : "Use a profile in this browser";
+  $("#auth-title").textContent = browserOnly ? profileTitle : "Sign in to save your project";
+  $("#auth-intro").textContent = Native.isNative ? AUTH_COPY.native : browserOnly ? AUTH_COPY.indexeddb : AUTH_COPY.account;
   setAuthMessage(message || "", error);
   renderAccountControls();
   if (!dialog.open) dialog.showModal();
@@ -1182,12 +1802,12 @@ function snapshotProject() {
 
 function signInSummary(summary, combined) {
   const where = session.target === "profile" ? "profile" : "account";
-  if (!combined) return `Your work from this browser is now saved to your ${where}.`;
+  if (!combined) return `Your work from ${HERE} is now saved to your ${where}.`;
   const parts = [];
   if (summary.answersAdded) parts.push(`${summary.answersAdded} answer${summary.answersAdded === 1 ? "" : "s"}`);
   if (summary.ideasAdded) parts.push(`${summary.ideasAdded} idea${summary.ideasAdded === 1 ? "" : "s"}`);
   if (summary.materialsAdded) parts.push(`${summary.materialsAdded} material${summary.materialsAdded === 1 ? "" : "s"}`);
-  let message = parts.length ? `Added your work from this browser to your ${where}: ${parts.join(", ")}.` : `Your ${where}'s project is open.`;
+  let message = parts.length ? `Added your work from ${HERE} to your ${where}: ${parts.join(", ")}.` : `Your ${where}'s project is open.`;
   if (summary.answersKeptAsMaterial) {
     const count = summary.answersKeptAsMaterial;
     message += ` ${count} answer${count === 1 ? " differed" : "s differed"} from your ${where}'s, so ${count === 1 ? "it was" : "they were"} kept as material to review in the project overview.`;
@@ -1215,7 +1835,7 @@ async function adoptWork(destination, carried) {
     sync.dirty = false;
     renderAll();
     setStatus(savedLabel());
-    toast("Your project is open. The work from this browser was kept separately here, because combining them would exceed the project limits.");
+    toast(`Your project is open. The work from ${HERE} was kept separately here, because combining them would exceed the project limits.`);
     return;
   }
   replaceProject({ ...project, revision: base.revision || 0 });
@@ -1291,6 +1911,7 @@ async function completeSignIn(user) {
   }
   await adoptWork(destination, carried);
   renderAccountControls();
+  await releaseGuestCapture();
 }
 
 /* After a session expired, keep editing with the work stored in this browser. */
@@ -1323,15 +1944,16 @@ async function continueAsGuest() {
 }
 
 function blockStorage() {
+  drafts.unavailable = true;
   sync.blocked = { kind: "storage", message: "Storage blocked" };
-  setStatus("Not saved — this browser blocks storage", "error");
+  setStatus(`Not saved — ${HERE} blocks storage`, "error");
   toast(session.mode === "indexeddb"
     ? "This browser is blocking site storage, so your work can't be kept. Allow site data for this page, or export your plan before leaving."
     : "This browser is blocking site storage, so your work can't be kept here. Sign in to save it to an account, or export your plan before leaving.");
 }
 
 function maybeOfferSignIn() {
-  if (session.target !== "guest" || !accountsEnabled() || !Logic.hasContent(state)) return;
+  if (Native.isNative || session.target !== "guest" || !accountsEnabled() || !Logic.hasContent(state)) return;
   const dismissedAt = Number(readStorage(STORAGE_KEYS.promptDismissed) || 0);
   if (dismissedAt && Date.now() - dismissedAt < PROMPT_DISMISS_DAYS * 86400000) return;
   const browserOnly = session.mode === "indexeddb";
@@ -1537,7 +2159,7 @@ async function staticRegister(email, password) {
   if (password.length < 8 || password.length > 200) throw new Error("Password must be between 8 and 200 characters.");
   return withStaticDatabase(async (database) => {
     const existing = await staticDatabaseRequest(database, "users", "readonly", (store) => store.get(normalized));
-    if (existing) throw new Error("A profile with this email already exists in this browser.");
+    if (existing) throw new Error(`A profile with this email already exists on ${HERE}.`);
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const user = {
       email: normalized,
@@ -1682,6 +2304,8 @@ async function loadApplicationOnce() {
 }
 
 async function detectMode() {
+  // The Android app has no server: everything stays on the device.
+  if (Native.isNative) return { mode: "indexeddb" };
   let response;
   try {
     response = await fetch("/api/config", { cache: "no-store" });
@@ -1713,8 +2337,12 @@ async function startGuestSession(notice) {
   }
   replaceProject(project || Logic.emptyProject());
   await loadApplication();
-  if (session.target === "memory") blockStorage();
-  else if (notice) toast(notice);
+  if (session.target === "memory") {
+    blockStorage();
+    return;
+  }
+  await recoverDrafts();
+  if (notice) toast(notice);
 }
 
 async function startAccountSession() {
@@ -1728,8 +2356,10 @@ async function startAccountSession() {
     await startGuestSession("Your session expired, so you're working without signing in. Sign in to open your account's project.");
     return;
   }
+  await recoverDrafts();
   await adoptStoredGuestWork();
   renderAccountControls();
+  await releaseGuestCapture();
 }
 
 /* A browser-only profile (static demo): at start-up, or right after signing in. */
@@ -1744,8 +2374,10 @@ async function startProfileSession(user, { atStartup = false } = {}) {
   session.user = { id: user.id, email: user.email };
   replaceProject((await loadBrowserProject(user.id)) || Logic.emptyProject());
   await loadApplication();
+  await recoverDrafts();
   await adoptStoredGuestWork();
   renderAccountControls();
+  await releaseGuestCapture();
 }
 
 async function initializeBuiltin() {
@@ -1824,14 +2456,50 @@ function bindUi() {
   renderStatusLegend();
   $("#project-title").addEventListener("input", () => {
     state.title = $("#project-title").value;
+    journal("title", state.title);
     markDirty();
   });
   $("#project-title").addEventListener("blur", () => {
     if (!state.title.trim()) {
       state.title = Logic.UNTITLED_TITLE;
       $("#project-title").value = state.title;
+      journal("title", state.title);
       markDirty();
     }
+  });
+  $("#idea-text").addEventListener("input", () => {
+    journalCapture();
+    fitTextarea($("#idea-text"));
+  });
+  $("#capture-expand").addEventListener("click", openCaptureEditor);
+  // The brand is the way home: show the idea inbox instead of reloading the page.
+  document.querySelector(".brand").addEventListener("click", (event) => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    closeDrawer();
+    showInbox();
+  });
+  $("#editor-text").addEventListener("input", onEditorInput);
+  $("#editor-done").addEventListener("click", closeEditor);
+  $("#editor-dialog").addEventListener("close", () => {
+    if (!$("#editor-dialog").open) finishEditing();
+  });
+  $("#menu-button").addEventListener("click", () => (isDrawerOpen() ? closeDrawer() : openDrawer()));
+  $("#drawer-close").addEventListener("click", () => closeDrawer({ returnFocus: true }));
+  $("#drawer-scrim").addEventListener("click", () => closeDrawer());
+  phoneLayout.addEventListener("change", () => {
+    if (!phoneLayout.matches) closeDrawer();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && isDrawerOpen()) closeDrawer({ returnFocus: true });
+  });
+  $("#drawer-login").addEventListener("click", () => {
+    closeDrawer();
+    showAuthPage("");
+  });
+  $("#drawer-sign-out").addEventListener("click", () => {
+    closeDrawer();
+    signOut();
   });
   $("#add-idea").addEventListener("click", addIdea);
   $("#idea-text").addEventListener("keydown", (event) => {
@@ -1845,7 +2513,11 @@ function bindUi() {
       return;
     }
     const result = importMaterial(textarea.value, "Pasted material");
-    if (result.added) textarea.value = "";
+    if (result.added) {
+      textarea.value = "";
+      journalCapture();
+      fitTextarea(textarea);
+    }
     toast(importSummary(result.added, result.problem ? [result.problem] : []));
   });
   $("#material-file").addEventListener("change", async (event) => {
@@ -1853,8 +2525,14 @@ function bindUi() {
     event.target.value = "";
     await importFiles(files);
   });
-  $("#overview-button").addEventListener("click", showOverview);
-  $("#admin-button").addEventListener("click", showAdmin);
+  $("#overview-button").addEventListener("click", () => {
+    closeDrawer();
+    showOverview();
+  });
+  $("#admin-button").addEventListener("click", () => {
+    closeDrawer();
+    showAdmin();
+  });
   $("#refresh-admin").addEventListener("click", loadAdminProjects);
   $("#theme-select").addEventListener("change", (event) => {
     state.theme = event.target.value;
@@ -1865,10 +2543,12 @@ function bindUi() {
   $("#overview-filter").addEventListener("change", renderOverview);
   $("#export-markdown").addEventListener("click", (event) => {
     event.preventDefault();
+    closeDrawer();
     exportPlan("markdown");
   });
   $("#export-pdf").addEventListener("click", (event) => {
     event.preventDefault();
+    closeDrawer();
     exportPlan("pdf");
   });
   $("#previous-stage").addEventListener("click", () => showStage(Math.max(0, activeStage - 1)));
@@ -1895,6 +2575,45 @@ function bindUi() {
     event.preventDefault();
     event.returnValue = "";
   });
+  // Save at once when the page is hidden, closed, or frozen (switching apps, closing the tab).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushPendingSave();
+  });
+  window.addEventListener("pagehide", () => {
+    flushPendingSave();
+  });
+  document.addEventListener("freeze", () => {
+    flushPendingSave();
+  });
+}
+
+/* The Android app: Back button, saving when the app is paused, and app-specific wording. */
+function setupNativeShell() {
+  document.documentElement.dataset.platform = "android";
+  $("#android-app-link").hidden = true;
+  $("#login-button").textContent = "Profiles";
+  $("#drawer-login").textContent = "Profiles";
+  // Older Android versions don't label Markdown files as text; the importer still refuses binary files.
+  $("#material-file").setAttribute("accept", "text/*,.md,.markdown,.txt,application/octet-stream");
+  if (Native.app) {
+    Native.app.addListener("backButton", () => {
+      handleNativeBack();
+    });
+    Native.app.addListener("pause", () => {
+      flushPendingSave();
+    });
+    Promise.resolve(Native.app.getInfo())
+      .then((info) => {
+        if (!info || !info.version) return;
+        $("#app-version").textContent = `Novel Architect ${info.version} for Android`;
+        $("#app-version").hidden = false;
+      })
+      .catch((error) => console.error(error));
+  }
+  // Ask the system to keep this app's storage even when the device runs low on space.
+  if (navigator.storage && typeof navigator.storage.persist === "function") {
+    navigator.storage.persist().catch(() => {});
+  }
 }
 
 async function initialize() {
@@ -1903,6 +2622,8 @@ async function initialize() {
     state.theme = storedTheme;
     document.documentElement.dataset.theme = storedTheme;
   }
+  applySystemColors(Logic.THEMES.includes(storedTheme) ? storedTheme : "dark");
+  if (Native.isNative) setupNativeShell();
   bindUi();
   setStatus("Loading project…", "pending");
   const { mode, config } = await detectMode();
@@ -1921,6 +2642,7 @@ async function initialize() {
     else {
       session.target = "local";
       await loadApplication();
+      await recoverDrafts();
     }
   } catch (error) {
     console.error(error);

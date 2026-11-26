@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Novel Architect</string>
+    <string name="title_activity_main">Novel Architect</string>
+    <string name="package_name">io.github.jonathanjiwu.novelarchitect</string>
+    <string name="custom_url_scheme">io.github.jonathanjiwu.novelarchitect</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark mode's page color (web/styles.css), shown until the page paints. -->
+    <color name="app_background">#080909</color>
+    <color name="brand_sage">#809580</color>
+</resources>

@@ -82,14 +82,16 @@ test("controls hidden by the app stay hidden", async () => {
   await context.close();
 });
 
-test("the phone layout fits the screen and keeps export and the project name", async () => {
-  const { context, page } = await newPage(browser, { viewport: { width: 390, height: 844 }, isMobile: true });
+test("the phone layout fits the screen and keeps export and the project name in the menu", async () => {
+  const { context, page } = await newPage(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   await page.goto(server.url);
   await waitForSaved(page);
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.equal(overflow, 0, "no horizontal scrolling");
+  assert.equal(await page.isVisible("#project-title"), false, "the menu starts closed");
+  await page.click("#menu-button");
   for (const selector of ["#project-title", "#export-markdown", "#export-pdf", "#progress-value"]) {
-    assert.equal(await page.isVisible(selector), true, selector);
+    await page.waitForSelector(selector, { state: "visible" });
   }
   await context.close();
 });

@@ -129,7 +129,7 @@ export async function newPage(browser, options = {}) {
   return { context, page };
 }
 
-const SAVED = /^(All changes saved|Saved in this browser)$/;
+const SAVED = /^(All changes saved|Saved in this browser|Saved on this device)$/;
 
 export async function waitForSaved(page) {
   await page.waitForFunction(

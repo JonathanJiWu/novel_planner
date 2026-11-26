@@ -2,14 +2,22 @@
   "name": "novel-architect",
   "version": "1.1.0",
   "private": true,
-  "description": "Browser tests for Novel Architect (the application itself is Python and plain JavaScript).",
+  "description": "Browser tests and the Android app wrapper for Novel Architect (the application itself is Python and plain JavaScript).",
   "scripts": {
     "test:js": "node --test \"tests/js/*.test.mjs\"",
     "test:e2e": "node --test --test-concurrency=1 \"tests/e2e/*.test.mjs\"",
-    "test": "npm run test:js && npm run test:e2e"
+    "test": "npm run test:js && npm run test:e2e",
+    "android:sync": "cap sync android",
+    "android:assets": "node scripts/android-assets.mjs"
   },
   "devDependencies": {
+    "@capacitor/cli": "8.6.0",
     "pdfjs-dist": "4.10.38",
     "playwright": "1.63.0"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.0",
+    "@capacitor/app": "8.1.2",
+    "@capacitor/core": "8.6.0"
   }
 }

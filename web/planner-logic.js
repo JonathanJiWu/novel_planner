@@ -503,6 +503,78 @@
     return markdown;
   }
 
+  // --- Unsaved drafts (app.js keeps one per writing field) -------------------
+
+  /* The value a draft field has in a project: "title", "answer:<id>", or "idea:<id>". */
+  function draftFieldValue(project, field) {
+    if (field === "title") return String(project.title == null ? "" : project.title);
+    if (field.startsWith("answer:")) {
+      const answers = project.answers || {};
+      const value = answers[field.slice("answer:".length)];
+      return value == null ? "" : String(value);
+    }
+    if (field.startsWith("idea:")) {
+      const idea = (project.ideas || []).find((item) => item.id === field.slice("idea:".length));
+      return idea ? String(idea.text) : undefined;
+    }
+    return undefined;
+  }
+
+  function applyDraftField(project, field, value, knownQuestionIds) {
+    if (field === "title") {
+      if (!value.trim()) return false;
+      project.title = value;
+      return true;
+    }
+    if (field.startsWith("answer:")) {
+      const questionId = field.slice("answer:".length);
+      if (!knownQuestionIds.has(questionId)) return false;
+      project.answers = project.answers || {};
+      project.answers[questionId] = value;
+      const decision = (project.question_states || {})[questionId];
+      // Like typing it: a changed answer is no longer settled.
+      if (decision && decision.certainty === "settled") decision.certainty = "provisional";
+      return true;
+    }
+    if (field.startsWith("idea:")) {
+      const idea = (project.ideas || []).find((item) => item.id === field.slice("idea:".length));
+      if (!idea || !value.trim()) return false;
+      idea.text = value;
+      return true;
+    }
+    return false;
+  }
+
+  /*
+   * Reconcile drafts left by a session that closed before its last save with the
+   * project as stored now. A draft typed on the stored revision is applied (it
+   * was simply not saved yet); a draft that predates a newer save is returned
+   * for review instead of overwriting that save; a draft the project already
+   * contains is discarded. Mutates `project`. The capture box draft ("capture")
+   * is not part of the project and is left to the caller.
+   */
+  function reconcileDrafts(project, records, knownQuestionIds) {
+    const known = knownQuestionIds instanceof Set ? knownQuestionIds : new Set(knownQuestionIds || []);
+    const revision = Number.isInteger(project.revision) ? project.revision : 0;
+    const result = { applied: [], review: [], discard: [] };
+    (records || []).forEach((record) => {
+      if (!record || typeof record.field !== "string" || record.field === "capture") return;
+      const value = record.value == null ? "" : String(record.value);
+      const current = draftFieldValue(project, record.field);
+      if (current === value) {
+        result.discard.push(record);
+        return;
+      }
+      if (current !== undefined && record.baseRevision === revision && applyDraftField(project, record.field, value, known)) {
+        result.applied.push(record);
+        return;
+      }
+      if (value.trim()) result.review.push(record);
+      else result.discard.push(record);
+    });
+    return result;
+  }
+
   return Object.freeze({
     LIMITS,
     DEFAULT_TITLE,
@@ -542,5 +614,7 @@
     hasContent,
     mergeProjects,
     stableHash,
+    draftFieldValue,
+    reconcileDrafts,
   });
 });

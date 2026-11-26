@@ -1,0 +1,19 @@
+{
+  "appId": "io.github.jonathanjiwu.novelarchitect",
+  "appName": "Novel Architect",
+  "webDir": "web",
+  "server": {
+    "androidScheme": "https",
+    "hostname": "localhost"
+  },
+  "android": {
+    "backgroundColor": "#080909",
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "css",
+      "initialViewportFitValueHint": "cover"
+    }
+  }
+}

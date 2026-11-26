@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="theme-color" content="#080909">
     <title>Novel Architect — Gather your story</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
@@ -10,11 +10,19 @@
   </head>
   <body>
     <div class="app-shell">
-      <aside class="sidebar">
-        <a class="brand" href="./" aria-label="Novel Architect home">
-          <span class="brand-mark">N</span>
-          <span>Novel <strong>Architect</strong></span>
-        </a>
+      <aside id="sidebar" class="sidebar" aria-label="Project menu">
+        <div class="brand-row">
+          <a class="brand" href="./" aria-label="Novel Architect home">
+            <span class="brand-mark">N</span>
+            <span>Novel <strong>Architect</strong></span>
+          </a>
+          <button id="drawer-close" class="drawer-close" type="button" aria-label="Close menu">×</button>
+        </div>
+        <div class="drawer-account">
+          <span id="drawer-account-label" class="drawer-account-label"></span>
+          <button id="drawer-login" class="secondary-button" type="button" hidden>Sign in</button>
+          <button id="drawer-sign-out" class="secondary-button" type="button" hidden>Sign out</button>
+        </div>
         <div class="project-label">YOUR PROJECT</div>
         <label class="project-title-label" for="project-title">Project name</label>
         <input id="project-title" class="project-title-input" maxlength="200" value="My Novel" autocomplete="off">
@@ -42,12 +50,18 @@
             <a id="export-markdown" class="export-link" href="/api/export">↓ &nbsp; Export writing plan</a>
             <a id="export-pdf" class="export-link" href="/api/export/pdf">↓ &nbsp; Export PDF</a>
           </div>
+          <a id="android-app-link" class="app-link" href="https://github.com/JonathanJiWu/novel_planner/raw/main/releases/novel-architect.apk">Get the Android app (APK)</a>
+          <p id="app-version" class="app-version" hidden></p>
         </div>
       </aside>
+      <div id="drawer-scrim" class="drawer-scrim" aria-hidden="true"></div>
 
       <main class="main-content">
         <header class="topbar">
-          <div class="breadcrumb">MY PROJECT <span>/</span> <b id="current-breadcrumb">IDEA INBOX</b></div>
+          <button id="menu-button" class="menu-button" type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false">
+            <span class="menu-icon" aria-hidden="true"></span>
+          </button>
+          <div class="breadcrumb"><span class="crumb-root">MY PROJECT</span><span class="crumb-sep">/</span><b id="current-breadcrumb">IDEA INBOX</b></div>
           <div class="topbar-actions">
             <span class="save-state" id="save-state" role="status" aria-live="polite"><span class="save-dot"></span> Loading project…</span>
             <span id="account-email" class="account-email" hidden></span>
@@ -78,7 +92,10 @@
           <p class="intro-copy">A scene you can’t forget. A character who won’t leave you alone. A question with no easy answer. Get it all down here—we’ll give it shape as you go.</p>
 
           <div class="capture-card">
-            <label for="idea-text" class="capture-label">What’s on your mind?</label>
+            <div class="capture-head">
+              <label for="idea-text" class="capture-label">What’s on your mind?</label>
+              <button id="capture-expand" class="expand-button" type="button">⤢ Full screen</button>
+            </div>
             <textarea id="idea-text" rows="5" maxlength="100000" placeholder="A character, a place, a what-if, a fragment of dialogue… Start anywhere."></textarea>
             <div class="capture-footer">
               <label class="category-picker">FILE UNDER
@@ -230,6 +247,22 @@
         <p id="auth-message" class="auth-message" role="status"></p>
         <button id="auth-continue" class="text-button auth-link" type="button">Continue without signing in</button>
       </form>
+    </dialog>
+    <dialog id="editor-dialog" class="editor-dialog" aria-labelledby="editor-title">
+      <div class="editor-shell">
+        <header class="editor-header">
+          <div class="editor-heading">
+            <span id="editor-kicker" class="editor-kicker"></span>
+            <h2 id="editor-title"></h2>
+          </div>
+          <button id="editor-done" class="primary-button" type="button">Done</button>
+        </header>
+        <textarea id="editor-text" class="editor-text" spellcheck="true" autocapitalize="sentences"></textarea>
+        <footer class="editor-footer">
+          <span id="editor-count"></span>
+          <span id="editor-note" class="editor-note"></span>
+        </footer>
+      </div>
     </dialog>
     <article id="print-view" class="print-view" aria-hidden="true"></article>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

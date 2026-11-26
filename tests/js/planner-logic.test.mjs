@@ -199,3 +199,70 @@ test("the status help covers every planning level and decision state", () => {
   assert.deepEqual(Object.keys(Logic.CERTAINTY_HELP), [...Logic.CERTAINTIES]);
   assert.equal(Logic.PLANNING_LEVEL_HELP.essential, "Must be sufficiently resolved before writing can begin.");
 });
+
+// --- Unsaved drafts ----------------------------------------------------------
+
+function draft(field, value, baseRevision) {
+  return { key: `guest|${field}`, owner: "guest", field, value, baseRevision, updatedAt: 1 };
+}
+
+test("drafts typed on the stored revision are applied; drafts it already holds are discarded", () => {
+  const [first, second] = questions;
+  const project = {
+    ...Logic.emptyProject(),
+    title: "Stored title",
+    revision: 4,
+    answers: { [first.question_id]: "Saved answer", [second.question_id]: "Same as the draft" },
+    question_states: { [first.question_id]: { planning_level: "essential", certainty: "settled" } },
+    ideas: [{ id: "idea-1", text: "Saved idea", category: "Story" }],
+  };
+  const records = [
+    draft(`answer:${first.question_id}`, "Typed after the last save", 4),
+    draft(`answer:${second.question_id}`, "Same as the draft", 4),
+    draft("title", "A newer title", 4),
+    draft("idea:idea-1", "An edited idea", 4),
+    draft("capture", "Left to the caller", 0),
+  ];
+  const outcome = Logic.reconcileDrafts(project, records, questions.map((question) => question.question_id));
+  assert.deepEqual(outcome.applied.map((record) => record.field), [`answer:${first.question_id}`, "title", "idea:idea-1"]);
+  assert.deepEqual(outcome.discard.map((record) => record.field), [`answer:${second.question_id}`]);
+  assert.deepEqual(outcome.review, []);
+  assert.equal(project.answers[first.question_id], "Typed after the last save");
+  assert.equal(project.question_states[first.question_id].certainty, "provisional", "a changed answer is no longer settled");
+  assert.equal(project.title, "A newer title");
+  assert.equal(project.ideas[0].text, "An edited idea");
+});
+
+test("drafts that predate a newer save are returned for review, never applied over it", () => {
+  const [first] = questions;
+  const project = { ...Logic.emptyProject(), revision: 7, answers: { [first.question_id]: "Saved later elsewhere" } };
+  const records = [
+    draft(`answer:${first.question_id}`, "Typed before that save", 6),
+    draft("answer:no_such_question", "An answer to a question that no longer exists", 7),
+    draft("idea:deleted-idea", "Text of an idea deleted since", 7),
+    draft("title", "   ", 7),
+    draft(`answer:${first.question_id}x`, "", 7),
+  ];
+  const outcome = Logic.reconcileDrafts(project, records, new Set(questions.map((question) => question.question_id)));
+  assert.equal(project.answers[first.question_id], "Saved later elsewhere");
+  assert.deepEqual(outcome.applied, []);
+  assert.deepEqual(outcome.review.map((record) => record.field), [
+    `answer:${first.question_id}`, "answer:no_such_question", "idea:deleted-idea",
+  ]);
+  assert.deepEqual(outcome.discard.map((record) => record.field), ["title", `answer:${first.question_id}x`], "empty drafts hold nothing to keep");
+});
+
+test("a deleted answer is a draft too, and a brand-new project accepts drafts typed before its first save", () => {
+  const [first] = questions;
+  const cleared = { ...Logic.emptyProject(), revision: 2, answers: { [first.question_id]: "To be deleted" } };
+  const outcome = Logic.reconcileDrafts(cleared, [draft(`answer:${first.question_id}`, "", 2)], [first.question_id]);
+  assert.equal(outcome.applied.length, 1);
+  assert.equal(cleared.answers[first.question_id], "");
+
+  const fresh = Logic.emptyProject();
+  const first_ = Logic.reconcileDrafts(fresh, [draft("title", "Named before the first save", 0)], []);
+  assert.equal(first_.applied.length, 1);
+  assert.equal(fresh.title, "Named before the first save");
+  assert.equal(Logic.draftFieldValue(fresh, "idea:missing"), undefined);
+  assert.equal(Logic.draftFieldValue(fresh, "answer:anything"), "");
+});

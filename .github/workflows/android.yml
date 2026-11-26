@@ -1,0 +1,75 @@
+name: Android app
+
+# Builds the Android app (Capacitor wrapper around web/) whenever the web app or
+# the Android project changes. The debug APK is uploaded as a build artifact.
+# With the signing secrets set (see README, "Android app"), a signed release APK
+# is built and uploaded too.
+
+on:
+  push:
+    paths:
+      - "web/**"
+      - "android/**"
+      - "capacitor.config.json"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - "android/**"
+      - "capacitor.config.json"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and lint the APK
+    runs-on: ubuntu-latest
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.NOVEL_ARCHITECT_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - run: npm ci
+      - name: Copy the web app into the Android project
+        run: npx cap sync android
+      - name: Build the debug APK and run Android lint
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug lintDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: novel-architect-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Build the signed release APK
+        if: env.HAS_SIGNING_KEY == 'true'
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NOVEL_ARCHITECT_KEYSTORE_BASE64 }}
+          NOVEL_ARCHITECT_KEYSTORE_PASSWORD: ${{ secrets.NOVEL_ARCHITECT_KEYSTORE_PASSWORD }}
+          NOVEL_ARCHITECT_KEY_PASSWORD: ${{ secrets.NOVEL_ARCHITECT_KEYSTORE_PASSWORD }}
+          NOVEL_ARCHITECT_KEY_ALIAS: novel-architect
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          NOVEL_ARCHITECT_KEYSTORE="$RUNNER_TEMP/release.jks" ./gradlew --no-daemon assembleRelease
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        if: env.HAS_SIGNING_KEY == 'true'
+        with:
+          name: novel-architect-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error

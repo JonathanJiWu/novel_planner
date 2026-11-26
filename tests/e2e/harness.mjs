@@ -186,7 +186,8 @@ export async function addIdea(page, text, category) {
 }
 
 export async function download(page, selector) {
-  const [file] = await Promise.all([page.waitForEvent("download"), page.click(selector)]);
+  // Shared CI runners can take many seconds to produce a PDF.
+  const [file] = await Promise.all([page.waitForEvent("download", { timeout: 90000 }), page.click(selector)]);
   return readFileSync(await file.path());
 }
 

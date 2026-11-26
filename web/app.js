@@ -1535,7 +1535,8 @@ function downloadBlob(blob, fileName) {
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  // Keep the file available while the browser starts the download (slow devices can take a while).
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
 }
 
 async function exportPlan(kind) {
@@ -1667,10 +1668,13 @@ function renderPrintView() {
 // ---------------------------------------------------------------------------
 
 async function showAdmin() {
+  const changed = activeStage !== -3;
+  leavePage(-3);
   activeStage = -3;
   setActiveSection("admin-page");
   $("#current-breadcrumb").textContent = "DATABASE ADMIN";
   renderNavigation();
+  settleScroll(changed);
   await loadAdminProjects();
 }
 

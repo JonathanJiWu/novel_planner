@@ -6,7 +6,7 @@
 |---|---|
 | Requires | Android 7.0 (API 24) or later, with Android System WebView kept up to date |
 | Size | 3.1 MB |
-| SHA-256 | `743e0134faa24f1abe493a4d5ad9188877f606c753b1a60bdd78a30fd5ff7ab8` |
+| SHA-256 | `87c708dbe1711c97e72f2dd7fa61cc700176f3a46eb658d61f493dd534af37c6` |
 | Signing certificate (SHA-256) | `6e:f3:29:32:77:cf:76:bc:7f:0b:a1:70:c1:04:1f:02:60:3a:c7:2b:ae:0d:9b:26:30:ce:90:40:2a:ac:03:00` |
 | Application ID | `io.github.jonathanjiwu.novelarchitect` |
 

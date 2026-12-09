@@ -9,6 +9,9 @@
  *   supabase  app.py with Supabase Auth and Postgres
  *   indexeddb static hosting (GitHub Pages) and the Android app: profiles and
  *             projects stay in this browser (or on the device)
+ *   cloud     static hosting and the Android app with web/supabase-config.json
+ *             filled in: Supabase accounts (email, magic link, Google, GitHub, …)
+ *             and projects synced through Supabase, with no server of our own
  *
  * Signing in is optional in every mode: visitors plan right away with their
  * project kept in this browser, and sign-in is offered as they work.
@@ -21,6 +24,13 @@ const SUPABASE_SDK = Object.freeze({
   src: "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js",
   integrity: "sha384-TcHRA3zBbn+Lexh5n+Oil4guNPOS3rjNDpGRAN46u/s/mB2IZ50ceC6TYDU2yvgK",
 });
+// The same library shipped with the site, for accounts without a server (web/vendor/README.md).
+const SUPABASE_LOCAL_SDK = Object.freeze({ src: "./vendor/supabase.js" });
+const CLOUD_CONFIG_URL = "./supabase-config.json";
+// Where Supabase sends the Android app back after signing in in the browser (AndroidManifest.xml).
+const NATIVE_AUTH_CALLBACK = "io.github.jonathanjiwu.novelarchitect://login-callback";
+// The copy of a signed-in account's project kept on this device (IndexedDB "projects").
+const CLOUD_COPY_PREFIX = "cloud:";
 const STORAGE_KEYS = Object.freeze({
   promptDismissed: "novel-architect-signin-prompt-dismissed",
   token: "novel-architect-auth-token",
@@ -28,6 +38,7 @@ const STORAGE_KEYS = Object.freeze({
   legacyProject: "novel-architect-project",
   migratedProject: "novel-architect-project-migrated",
   theme: "novel-architect-theme",
+  handledSignInCode: "novel-architect-handled-sign-in-code",
 });
 const AUTH_COPY = Object.freeze({
   account: "Sign in or create an account to keep your project with your account and open it on any device. "
@@ -156,6 +167,16 @@ function savedLabel() {
   return Native.isNative ? "Saved on this device" : "Saved in this browser";
 }
 
+/* Accounts through Supabase: with our server ("supabase") or straight from this page ("cloud"). */
+function usesSupabase() {
+  return session.mode === "supabase" || session.mode === "cloud";
+}
+
+/* Projects kept by this page itself rather than by a Novel Architect server. */
+function serverless() {
+  return session.mode === "indexeddb" || session.mode === "cloud";
+}
+
 function plural(count, noun) {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
@@ -259,6 +280,7 @@ async function persist(payload) {
       return { ok: false, status: 0, detail: "This browser could not store the project." };
     }
   }
+  if (session.mode === "cloud") return persistCloud(payload);
   let response;
   try {
     response = await apiFetch("/api/project", {
@@ -337,16 +359,7 @@ async function saveProject({ force = false } = {}) {
     return false;
   }
   if (result.status === 401) {
-    session.target = "expired";
-    session.token = "";
-    writeStorage(STORAGE_KEYS.token, null);
-    sync.blocked = { kind: "auth", message: "Session expired" };
-    setStatus("Not saved — sign in again", "error");
-    renderAccountControls();
-    showAuthPage(
-      "Your session has expired. Sign in again to keep saving to your account, or continue without signing in to keep your changes in this browser.",
-      { error: true, reason: "expired" },
-    );
+    sessionExpired();
     return false;
   }
   if (result.status === 400 || result.status === 413 || result.status === 422) {
@@ -354,9 +367,28 @@ async function saveProject({ force = false } = {}) {
   }
   // Network failure or temporary server problem: retry with backoff.
   sync.retryDelay = Math.min(MAX_RETRY_DELAY, sync.retryDelay ? sync.retryDelay * 2 : 1000);
-  setStatus(`Not saved yet — retrying in ${Math.round(sync.retryDelay / 1000)}s`, "error");
+  if (session.mode === "cloud" && result.status === 0 && result.keptOnDevice) {
+    // The project is already stored on this device; it syncs when the account is reachable.
+    setStatus("Offline — saved on this device", "pending");
+  } else {
+    setStatus(`Not saved yet — retrying in ${Math.round(sync.retryDelay / 1000)}s`, "error");
+  }
   scheduleSave(sync.retryDelay);
   return false;
+}
+
+/* The account's sign-in ended (expired, or signed out elsewhere): keep the work and ask to sign in again. */
+function sessionExpired() {
+  session.target = "expired";
+  session.token = "";
+  writeStorage(STORAGE_KEYS.token, null);
+  sync.blocked = { kind: "auth", message: "Session expired" };
+  setStatus("Not saved — sign in again", "error");
+  renderAccountControls();
+  showAuthPage(
+    `Your session has expired. Sign in again to keep saving to your account, or continue without signing in to keep your changes ${Native.isNative ? "on this device" : "in this browser"}.`,
+    { error: true, reason: "expired" },
+  );
 }
 
 /* Save now instead of after the usual short pause: on page changes and when the app goes to the background. */
@@ -364,6 +396,149 @@ function flushPendingSave() {
   if (!appLoaded || sync.blocked) return Promise.resolve(false);
   if (!sync.dirty && !sync.inFlight) return Promise.resolve(true);
   return saveProject();
+}
+
+// ---------------------------------------------------------------------------
+// Accounts without a server ("cloud"): the project row is read and written
+// through two database functions (supabase_schema.sql) that run as the
+// signed-in person, so Row Level Security keeps every account to its own row.
+// A copy is also kept on this device, so the project opens and keeps saving
+// offline and syncs when the account is reachable again.
+// ---------------------------------------------------------------------------
+
+function cloudStatus(error, status) {
+  const code = String((error && error.code) || "");
+  const message = String((error && error.message) || "");
+  if (status === 401 || code.startsWith("PGRST30") || /jwt/i.test(message)) return 401;
+  if (code === "42501") return status === 403 ? 403 : 401;
+  if (["22023", "22P02", "54000"].includes(code)) return 400;
+  if (!status) return 0;
+  return status;
+}
+
+/* A projects row (owner_id, title, data, revision, updated_at) as the page's project. */
+function cloudProject(row) {
+  if (!row || typeof row !== "object") return null;
+  const data = row.data && typeof row.data === "object" ? row.data : {};
+  return { ...data, title: data.title || row.title, revision: Number(row.revision) || 1, saved_at: row.updated_at || null };
+}
+
+async function cloudLoadProject() {
+  let result;
+  try {
+    result = await session.supabase.rpc("load_my_project");
+  } catch (error) {
+    throw Object.assign(new Error("The account could not be reached."), { status: 0 });
+  }
+  if (result.error) {
+    throw Object.assign(new Error(result.error.message), { status: cloudStatus(result.error, result.status) });
+  }
+  return cloudProject(result.data) || Logic.emptyProject();
+}
+
+async function cloudSaveProject(payload) {
+  const title = Logic.normalizeTitle(payload.title);
+  const data = { ...payload, title };
+  delete data.revision;
+  delete data.saved_at;
+  let result;
+  try {
+    result = await session.supabase.rpc("save_my_project", {
+      expected_revision: Number.isInteger(payload.revision) ? payload.revision : 0,
+      new_title: title,
+      new_data: data,
+    });
+  } catch (error) {
+    return { ok: false, status: 0, detail: "The account could not be reached." };
+  }
+  if (result.error) {
+    const status = cloudStatus(result.error, result.status);
+    return { ok: false, status, detail: status === 400 ? result.error.message : "The project could not be saved." };
+  }
+  const body = result.data || {};
+  if (body.ok) return { ok: true, project: cloudProject(body.project) };
+  return { ok: false, status: 409, project: cloudProject(body.project) || Logic.emptyProject() };
+}
+
+function cloudCopyOwner() {
+  return session.user && session.user.id ? `${CLOUD_COPY_PREFIX}${session.user.id}` : null;
+}
+
+async function readCloudCopy() {
+  const ownerId = cloudCopyOwner();
+  if (!ownerId) return null;
+  const record = await withStaticDatabase((database) => staticDatabaseRequest(database, "projects", "readonly", (store) => store.get(ownerId)));
+  if (!record) return null;
+  return { project: { ...record.data, revision: record.revision || 0, saved_at: record.updatedAt || null }, unsynced: Boolean(record.unsynced) };
+}
+
+/* Keep the account's project on this device; `unsynced` marks changes the account does not have yet. */
+async function writeCloudCopy(project, unsynced) {
+  const ownerId = cloudCopyOwner();
+  if (!ownerId || !project) return false;
+  const data = { ...project };
+  const revision = Number.isInteger(data.revision) ? data.revision : 0;
+  delete data.revision;
+  delete data.saved_at;
+  const record = { ownerId, email: (session.user && session.user.email) || null, data, revision, unsynced, updatedAt: project.saved_at || new Date().toISOString() };
+  try {
+    await withStaticDatabase((database) => staticDatabaseRequest(database, "projects", "readwrite", (store) => store.put(record)));
+    return true;
+  } catch (error) {
+    console.error(error);
+    return false;
+  }
+}
+
+async function persistCloud(payload) {
+  const keptOnDevice = await writeCloudCopy(payload, true);
+  const result = await cloudSaveProject(payload);
+  if (result.ok) await writeCloudCopy(result.project, false);
+  return { ...result, keptOnDevice };
+}
+
+/*
+ * The account's project to open: the account's own copy, unless this device has
+ * changes the account doesn't have yet. Returns { project, newer, offline }:
+ * `newer` is the account's copy when it moved on while this device also changed
+ * (the writer chooses which to keep); `offline` when only the device copy is available.
+ */
+async function openCloudProject() {
+  let local = null;
+  try {
+    local = await readCloudCopy();
+  } catch (error) {
+    console.error(error);
+  }
+  let remote;
+  try {
+    remote = await cloudLoadProject();
+  } catch (error) {
+    if (error.status === 401 || !local) throw error;
+    return { project: local.project, unsynced: local.unsynced, offline: true };
+  }
+  if (local && local.unsynced && local.project.revision === (remote.revision || 0)) {
+    return { project: local.project, unsynced: true };
+  }
+  if (local && local.unsynced) return { project: local.project, unsynced: true, newer: remote };
+  await writeCloudCopy(remote, false);
+  return { project: remote, unsynced: false };
+}
+
+/* The signed-in user Supabase stored on this device, for opening the account's copy offline. */
+function storedSupabaseUser() {
+  try {
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (!/^sb-.+-auth-token$/.test(key)) continue;
+      const stored = JSON.parse(window.localStorage.getItem(key) || "null");
+      const user = stored && (stored.user || (stored.currentSession && stored.currentSession.user));
+      if (user && user.id) return { id: user.id, email: user.email || "" };
+    }
+  } catch {
+    // Unreadable storage: treat as signed out.
+  }
+  return null;
 }
 
 function blockSaving(kind, message) {
@@ -399,6 +574,8 @@ function resolveConflict(keepMine) {
   replaceProject(serverProject);
   sync.dirty = false;
   discardDrafts();
+  // The device copy now matches the account again (accounts without a server).
+  if (session.mode === "cloud" && isSignedIn()) writeCloudCopy(serverProject, false);
   renderAll();
   setStatus(savedLabel());
   toast("Loaded the saved version of the project.");
@@ -1541,11 +1718,13 @@ function downloadBlob(blob, fileName) {
 
 async function exportPlan(kind) {
   const storageBlocked = Boolean(sync.blocked && sync.blocked.kind === "storage");
-  if (!(await saveProject()) && !storageBlocked) {
+  // Offline with an account: the project is kept on this device, so export what is on screen.
+  const offlineCloud = session.mode === "cloud" && !sync.blocked;
+  if (!(await saveProject()) && !storageBlocked && !offlineCloud) {
     toast(sync.blocked ? "Your latest changes are not saved yet, so the export was not created." : "Your changes could not be saved. Try exporting again.");
     return;
   }
-  if (session.mode === "indexeddb") {
+  if (serverless()) {
     if (kind === "pdf") {
       await printPlan();
       return;
@@ -1745,7 +1924,7 @@ function renderAccountControls() {
   $("#account-email").hidden = !email;
   $("#account-email").textContent = email || "";
   $("#admin-button").hidden = !(signedIn && session.user && session.user.is_admin);
-  const passwordless = session.mode === "supabase";
+  const passwordless = usesSupabase();
   $("#magic-link").hidden = !passwordless;
   document.querySelector(".oauth-actions").hidden = !passwordless;
   if (signedIn || !accountsEnabled()) $("#account-prompt").hidden = true;
@@ -1762,7 +1941,8 @@ function accountLabel() {
   }
   if (session.target === "expired") return "Signed out. Sign in again to keep saving to your account.";
   if (session.target === "memory") return `Not signed in. ${Native.isNative ? "This device" : "This browser"} is blocking storage.`;
-  return Native.isNative ? "No profile. Your work is saved on this device." : "Not signed in. Your work is saved in this browser.";
+  if (Native.isNative && session.mode === "indexeddb") return "No profile. Your work is saved on this device.";
+  return `Not signed in. Your work is saved ${Native.isNative ? "on this device" : "in this browser"}.`;
 }
 
 function setAuthMessage(message, failed = false) {
@@ -1779,7 +1959,7 @@ function showAuthPage(message, { error = false, reason = "signin" } = {}) {
   const browserOnly = session.mode === "indexeddb";
   const profileTitle = Native.isNative ? "Use a profile on this device" : "Use a profile in this browser";
   $("#auth-title").textContent = browserOnly ? profileTitle : "Sign in to save your project";
-  $("#auth-intro").textContent = Native.isNative ? AUTH_COPY.native : browserOnly ? AUTH_COPY.indexeddb : AUTH_COPY.account;
+  $("#auth-intro").textContent = !browserOnly ? AUTH_COPY.account : Native.isNative ? AUTH_COPY.native : AUTH_COPY.indexeddb;
   setAuthMessage(message || "", error);
   renderAccountControls();
   if (!dialog.open) dialog.showModal();
@@ -1882,7 +2062,7 @@ async function completeSignIn(user) {
   }
   // Make sure the latest work done without an account is stored before switching.
   if (priorTarget === "guest") await saveProject();
-  const carried = (priorTarget === "guest" || priorTarget === "memory") && Logic.hasContent(state) ? snapshotProject() : null;
+  let carried = (priorTarget === "guest" || priorTarget === "memory") && Logic.hasContent(state) ? snapshotProject() : null;
   session.user = { ...(priorTarget === "expired" && previous ? previous : {}), ...(user || {}) };
   session.target = session.mode === "indexeddb" ? "profile" : "account";
   if (session.mode !== "indexeddb") {
@@ -1905,8 +2085,17 @@ async function completeSignIn(user) {
   }
   setStatus("Opening your project…", "pending");
   let destination;
+  let unsynced = false;
   try {
-    destination = await loadDestinationProject();
+    if (session.mode === "cloud") {
+      const opened = await openCloudProject();
+      destination = opened.newer || opened.project;
+      unsynced = opened.unsynced && !opened.newer;
+      // Changes this device made while signed out of a newer account copy come along like browser work.
+      if (opened.newer) carried = carried ? Logic.mergeProjects(opened.project, carried, questionBank).project : opened.project;
+    } else {
+      destination = await loadDestinationProject();
+    }
   } catch (error) {
     console.error(error);
     // Everything done so far is stored in this browser; a reload adopts it.
@@ -1914,6 +2103,7 @@ async function completeSignIn(user) {
     return;
   }
   await adoptWork(destination, carried);
+  if (unsynced && !sync.dirty) markDirty();
   renderAccountControls();
   await releaseGuestCapture();
 }
@@ -1957,7 +2147,7 @@ function blockStorage() {
 }
 
 function maybeOfferSignIn() {
-  if (Native.isNative || session.target !== "guest" || !accountsEnabled() || !Logic.hasContent(state)) return;
+  if ((Native.isNative && session.mode === "indexeddb") || session.target !== "guest" || !accountsEnabled() || !Logic.hasContent(state)) return;
   const dismissedAt = Number(readStorage(STORAGE_KEYS.promptDismissed) || 0);
   if (dismissedAt && Date.now() - dismissedAt < PROMPT_DISMISS_DAYS * 86400000) return;
   const browserOnly = session.mode === "indexeddb";
@@ -1972,6 +2162,12 @@ function dismissAccountPrompt() {
 }
 
 async function loadCurrentUser() {
+  if (session.mode === "cloud") {
+    const { data, error } = await session.supabase.auth.getUser();
+    if (error || !data || !data.user) throw Object.assign(new Error("Session expired"), { status: 401 });
+    session.user = { ...(session.user || {}), id: data.user.id, email: data.user.email || "", is_admin: false };
+    return;
+  }
   const response = await apiFetch("/api/me");
   if (response.status === 401) throw Object.assign(new Error("Session expired"), { status: 401 });
   if (!response.ok) throw new Error("Could not verify the current account.");
@@ -2005,7 +2201,7 @@ async function builtinAuth(path, { email, password }) {
 }
 
 function supabaseUnavailable() {
-  if (session.mode !== "supabase" || session.supabase) return false;
+  if (!usesSupabase() || session.supabase) return false;
   setAuthMessage("Sign-in is unavailable right now because the authentication library could not be loaded. Your work is still saved in this browser.", true);
   return true;
 }
@@ -2024,7 +2220,7 @@ async function handleSignIn(event) {
       await startProfileSession(await staticLogin(email, password));
     } else if (session.mode === "builtin") {
       await completeSignIn(await builtinAuth("/api/auth/login", { email, password }));
-    } else if (session.mode === "supabase") {
+    } else if (usesSupabase()) {
       const { error } = await session.supabase.auth.signInWithPassword({ email, password });
       if (error) setAuthMessage(error.message, true);
     }
@@ -2046,9 +2242,13 @@ async function handleRegister() {
       await startProfileSession(await staticRegister(email, password));
     } else if (session.mode === "builtin") {
       await completeSignIn(await builtinAuth("/api/auth/register", { email, password }));
-    } else if (session.mode === "supabase") {
-      const { error } = await session.supabase.auth.signUp({ email, password, options: { emailRedirectTo: session.authRedirectUrl } });
-      setAuthMessage(error ? error.message : "Account created. Check your email to confirm it, then sign in. Your work stays saved in this browser meanwhile.", Boolean(error));
+    } else if (usesSupabase()) {
+      const { data, error } = await session.supabase.auth.signUp({ email, password, options: { emailRedirectTo: session.authRedirectUrl } });
+      if (error) setAuthMessage(error.message, true);
+      // With email confirmation off, the account is signed in at once (and the dialog closes).
+      else if (!data || !data.session) {
+        setAuthMessage(`Account created. Check your email to confirm it, then sign in. Your work stays saved ${Native.isNative ? "on this device" : "in this browser"} meanwhile.`);
+      }
     }
   } catch (error) {
     setAuthMessage(error.message || "Could not create the account.", true);
@@ -2064,7 +2264,7 @@ async function handleMagicLink() {
   if (supabaseUnavailable()) return;
   try {
     const { error } = await session.supabase.auth.signInWithOtp({ email, options: { emailRedirectTo: session.authRedirectUrl } });
-    setAuthMessage(error ? error.message : "Magic link sent. Check your email; your work stays saved in this browser.", Boolean(error));
+    setAuthMessage(error ? error.message : `Sign-in link sent. Open it on this ${Native.isNative ? "device" : "device and browser"}; your work stays saved here meanwhile.`, Boolean(error));
   } catch (error) {
     setAuthMessage(error.message || "Could not send the magic link.", true);
   }
@@ -2076,11 +2276,17 @@ async function handleOAuth(button) {
   await saveProject();
   setAuthMessage(`Opening ${button.textContent.trim()} sign-in…`);
   try {
-    const { error } = await session.supabase.auth.signInWithOAuth({
+    // The Android app signs in in the system browser (providers refuse embedded pages) and returns by link.
+    const external = Native.isNative && Native.shell;
+    const { data, error } = await session.supabase.auth.signInWithOAuth({
       provider: button.dataset.provider,
-      options: { redirectTo: session.authRedirectUrl, skipBrowserRedirect: false },
+      options: { redirectTo: session.authRedirectUrl, skipBrowserRedirect: Boolean(external) },
     });
     if (error) setAuthMessage(error.message, true);
+    else if (external && data && data.url) {
+      await Native.shell.openExternal({ url: data.url });
+      setAuthMessage(`Finish signing in with ${button.textContent.trim()} in the browser; you'll come back here.`);
+    }
   } catch (error) {
     setAuthMessage(error.message || `${button.textContent.trim()} sign-in could not start.`, true);
   }
@@ -2092,12 +2298,16 @@ async function signOut() {
     if (!discard) return;
   }
   sync.dirty = false;
+  session.signingOut = true;
   try {
     if (session.mode === "builtin" && session.token) {
       await apiFetch("/api/auth/logout", { method: "POST" });
-    } else if (session.mode === "supabase" && session.supabase) {
+    } else if (usesSupabase() && session.supabase) {
       await session.supabase.auth.signOut();
     }
+    // The account's copy on this device goes too: the next person here starts fresh.
+    const copy = session.mode === "cloud" && isSignedIn() ? cloudCopyOwner() : null;
+    if (copy) await deleteBrowserProject(copy);
   } catch (error) {
     console.error(error);
   }
@@ -2263,8 +2473,10 @@ function loadScript({ src, integrity }) {
   return new Promise((resolve, reject) => {
     const script = document.createElement("script");
     script.src = src;
-    script.integrity = integrity;
-    script.crossOrigin = "anonymous";
+    if (integrity) {
+      script.integrity = integrity;
+      script.crossOrigin = "anonymous";
+    }
     script.onload = resolve;
     script.onerror = () => reject(new Error(`Could not load ${src}`));
     document.head.append(script);
@@ -2289,8 +2501,8 @@ function loadApplication() {
 
 async function loadApplicationOnce() {
   if (appLoaded) return;
-  const staticFiles = session.mode === "indexeddb";
-  const fromServer = session.target === "account" || session.target === "local";
+  const staticFiles = serverless();
+  const fromServer = (session.target === "account" && session.mode !== "cloud") || session.target === "local";
   const [questions, stageList, project] = await Promise.all([
     fetchJson(staticFiles ? "./questions.json" : "/api/questions"),
     fetchJson(staticFiles ? "./stages.json" : "/api/stages"),
@@ -2308,8 +2520,8 @@ async function loadApplicationOnce() {
 }
 
 async function detectMode() {
-  // The Android app has no server: everything stays on the device.
-  if (Native.isNative) return { mode: "indexeddb" };
+  // The Android app has no server of its own.
+  if (Native.isNative) return serverlessMode();
   let response;
   try {
     response = await fetch("/api/config", { cache: "no-store" });
@@ -2317,16 +2529,38 @@ async function detectMode() {
     return { mode: "unreachable" };
   }
   // Static hosting has no API: /api/config is missing (or answered with a page).
-  if (response.status === 404) return { mode: "indexeddb" };
+  if (response.status === 404) return serverlessMode();
   if (!response.ok) return { mode: "unreachable" };
   let config;
   try {
     config = await response.json();
   } catch {
-    return { mode: "indexeddb" };
+    return serverlessMode();
   }
   const mode = config.auth_mode || (config.supabase_configured ? "supabase" : "local");
   return { mode, config };
+}
+
+/* Without a server: Supabase accounts when supabase-config.json is filled in, else on-device profiles. */
+async function serverlessMode() {
+  const config = await loadCloudConfig();
+  return config ? { mode: "cloud", config } : { mode: "indexeddb" };
+}
+
+async function loadCloudConfig() {
+  let config;
+  try {
+    const response = await fetch(CLOUD_CONFIG_URL, { cache: "no-store" });
+    if (!response.ok) return null;
+    config = await response.json();
+  } catch {
+    return null;
+  }
+  const url = String((config && config.supabase_url) || "").trim().replace(/\/+$/, "");
+  const key = String((config && (config.supabase_anon_key || config.supabase_publishable_key)) || "").trim();
+  // HTTPS, or plain HTTP on this computer for development.
+  if (!key || !/^(https:\/\/[^/\s]+|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/.test(url)) return null;
+  return { supabase_url: url, supabase_anon_key: key, oauth_providers: String(config.oauth_providers || "") };
 }
 
 /* Not signed in: plan right away, with the project kept in this browser. */
@@ -2351,7 +2585,12 @@ async function startGuestSession(notice) {
 
 async function startAccountSession() {
   session.target = "account";
+  let opened = null;
   try {
+    if (session.mode === "cloud") {
+      opened = await openCloudProject();
+      replaceProject(opened.project);
+    }
     await loadApplication();
   } catch (error) {
     if (error.status !== 401) throw error;
@@ -2359,6 +2598,17 @@ async function startAccountSession() {
     writeStorage(STORAGE_KEYS.token, null);
     await startGuestSession("Your session expired, so you're working without signing in. Sign in to open your account's project.");
     return;
+  }
+  if (opened && opened.newer) {
+    // This device changed the project while the account's copy also moved on: the writer chooses.
+    sync.dirty = true;
+    showConflict(opened.newer);
+  } else if (opened && opened.unsynced) {
+    markDirty();
+  }
+  if (opened && opened.offline) {
+    setStatus(opened.unsynced ? "Offline — saved on this device" : "Offline — opened from this device", "pending");
+    toast("You're offline, so your project opened from this device. Changes are kept here and sync when you're back online.");
   }
   await recoverDrafts();
   await adoptStoredGuestWork();
@@ -2407,13 +2657,19 @@ async function initializeBuiltin() {
 }
 
 async function initializeSupabase(config) {
-  session.authRedirectUrl = config.public_app_url || `${window.location.origin}${window.location.pathname}`;
+  const cloud = session.mode === "cloud";
+  if (cloud) $("#export-pdf").textContent = "↓  Print or save as PDF";
+  session.authRedirectUrl = Native.isNative
+    ? NATIVE_AUTH_CALLBACK
+    : config.public_app_url || `${window.location.origin}${window.location.pathname}`;
   const providers = String(config.oauth_providers || "").split(",").map((provider) => provider.trim()).filter(Boolean);
   document.querySelectorAll("[data-provider]").forEach((button) => {
     button.hidden = !providers.includes(button.dataset.provider);
   });
+  // A sign-in that came back with an error (for example, cancelled at the provider).
+  const returnedError = Native.isNative ? "" : takeAuthCallbackError();
   try {
-    if (!window.supabase) await loadScript(SUPABASE_SDK);
+    if (!window.supabase) await loadScript(cloud ? SUPABASE_LOCAL_SDK : SUPABASE_SDK);
   } catch (error) {
     // Planning still works; signing in waits until the library can load.
     console.error(error);
@@ -2421,14 +2677,19 @@ async function initializeSupabase(config) {
     return;
   }
   session.supabase = window.supabase.createClient(config.supabase_url, config.supabase_anon_key, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      // The app receives sign-in links itself (listenForNativeSignIn).
+      detectSessionInUrl: !Native.isNative,
+      ...(cloud ? { flowType: "pkce" } : {}),
+    },
   });
-  const { data } = await session.supabase.auth.getSession();
-  session.token = (data.session && data.session.access_token) || "";
   session.supabase.auth.onAuthStateChange((event, authSession) => {
     session.token = (authSession && authSession.access_token) || "";
     if (event === "SIGNED_OUT") {
-      if (appLoaded && isSignedIn()) window.location.reload();
+      // Signed out elsewhere or the sign-in expired: keep the work and ask to sign in again.
+      if (appLoaded && isSignedIn() && !session.signingOut) sessionExpired();
       return;
     }
     if (authSession && event === "SIGNED_IN" && !isSignedIn() && appLoaded) {
@@ -2436,16 +2697,85 @@ async function initializeSupabase(config) {
       setTimeout(() => completeSignIn({ id: authSession.user.id, email: authSession.user.email }), 0);
     }
   });
-  if (!session.token) {
+  if (cloud && Native.isNative) await listenForNativeSignIn();
+  const { data, error } = await session.supabase.auth.getSession();
+  session.token = (data.session && data.session.access_token) || "";
+  let user = data.session ? { id: data.session.user.id, email: data.session.user.email } : null;
+  // Offline with an expired token: open the account's copy on this device; Supabase refreshes the sign-in once online.
+  if (!user && cloud && error && (error.name === "AuthRetryableFetchError" || !error.status)) user = storedSupabaseUser();
+  // A sign-in link from another browser carries a code this browser cannot use (no PKCE verifier).
+  const strandedCode = !user && cloud && !Native.isNative && takeStrandedSignInCode();
+  if (!user) {
     await startGuestSession();
+    if (returnedError) showAuthPage(`Sign-in did not finish: ${returnedError}`, { error: true });
+    else if (strandedCode) {
+      showAuthPage("This sign-in link was opened in a different browser from the one that asked for it. Open it there, or sign in here with your password or a new link.", { error: true });
+    }
     return;
   }
-  session.user = { id: data.session.user.id, email: data.session.user.email };
+  session.user = user;
   await startAccountSession();
+}
+
+/* Remove an OAuth or email-link error from the address and return its message. */
+function takeAuthCallbackError() {
+  const page = `${window.location.origin}${window.location.pathname}`;
+  const callback = Logic.parseAuthCallback(window.location.href, page);
+  if (!callback || !callback.error) return "";
+  const url = new URL(window.location.href);
+  ["error", "error_code", "error_description", "sb_flow_id"].forEach((name) => url.searchParams.delete(name));
+  url.hash = "";
+  window.history.replaceState(window.history.state, "", url.toString());
+  return callback.error;
+}
+
+function takeStrandedSignInCode() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("code")) return false;
+  url.searchParams.delete("code");
+  url.searchParams.delete("sb_flow_id");
+  window.history.replaceState(window.history.state, "", url.toString());
+  return true;
+}
+
+/* Android: Supabase sends the browser back to io.github.jonathanjiwu.novelarchitect://login-callback. */
+async function listenForNativeSignIn() {
+  if (!Native.app) return;
+  Native.app.addListener("appUrlOpen", (event) => {
+    finishNativeSignIn(event && event.url);
+  });
+  try {
+    // The app may have been started by the sign-in link itself.
+    const launch = await Native.app.getLaunchUrl();
+    if (launch && launch.url) await finishNativeSignIn(launch.url);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+async function finishNativeSignIn(url) {
+  const callback = Logic.parseAuthCallback(url, NATIVE_AUTH_CALLBACK);
+  if (!callback || !session.supabase) return;
+  if (callback.error) {
+    showAuthPage(`Sign-in did not finish: ${callback.error}`, { error: true });
+    return;
+  }
+  // Android reports the link that started the app again after every reload: use each code once.
+  if (!callback.code || readStorage(STORAGE_KEYS.handledSignInCode) === callback.code) return;
+  writeStorage(STORAGE_KEYS.handledSignInCode, callback.code);
+  if ($("#auth-dialog").open) setAuthMessage("Signing in…");
+  const { error } = await session.supabase.auth.exchangeCodeForSession(callback.code, callback.flowId ? { flowId: callback.flowId } : undefined);
+  // On success Supabase reports SIGNED_IN, which opens the account (onAuthStateChange above).
+  if (error) showAuthPage(`Sign-in did not finish: ${error.message}`, { error: true });
 }
 
 async function initializeStatic() {
   $("#export-pdf").textContent = "↓  Print or save as PDF";
+  if (Native.isNative) {
+    // On-device profiles in the app are called profiles, not accounts.
+    $("#login-button").textContent = "Profiles";
+    $("#drawer-login").textContent = "Profiles";
+  }
   let user = null;
   try {
     user = await loadStaticAuthSession();
@@ -2589,14 +2919,15 @@ function bindUi() {
   document.addEventListener("freeze", () => {
     flushPendingSave();
   });
+  window.addEventListener("online", () => {
+    if (appLoaded && sync.dirty && !sync.blocked) saveProject();
+  });
 }
 
 /* The Android app: Back button, saving when the app is paused, and app-specific wording. */
 function setupNativeShell() {
   document.documentElement.dataset.platform = "android";
   $("#android-app-link").hidden = true;
-  $("#login-button").textContent = "Profiles";
-  $("#drawer-login").textContent = "Profiles";
   // Older Android versions don't label Markdown files as text; the importer still refuses binary files.
   $("#material-file").setAttribute("accept", "text/*,.md,.markdown,.txt,application/octet-stream");
   if (Native.app) {
@@ -2642,7 +2973,7 @@ async function initialize() {
   try {
     if (mode === "indexeddb") await initializeStatic();
     else if (mode === "builtin") await initializeBuiltin();
-    else if (mode === "supabase") await initializeSupabase(config);
+    else if (mode === "supabase" || mode === "cloud") await initializeSupabase(config);
     else {
       session.target = "local";
       await loadApplication();

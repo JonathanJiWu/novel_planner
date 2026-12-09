@@ -34,8 +34,8 @@ import java.nio.charset.StandardCharsets;
 /**
  * Native features the web app needs on Android: saving an exported file where the writer chooses
  * (Downloads, Drive, ...), printing the plan through Android's print dialog (which offers Save as
- * PDF), and matching the system bars to the app's theme. Called from web/app.js as
- * window.Capacitor.Plugins.NovelArchitect.
+ * PDF), opening account sign-in in the browser, and matching the system bars to the app's theme.
+ * Called from web/app.js as window.Capacitor.Plugins.NovelArchitect.
  */
 @CapacitorPlugin(name = "NovelArchitect")
 public class NovelArchitectPlugin extends Plugin {
@@ -158,6 +158,29 @@ public class NovelArchitectPlugin extends Plugin {
                 call.reject("Printing could not start.", error);
             }
         });
+    }
+
+    /**
+     * Opens a web page in the system browser. Signing in with Google or GitHub happens there
+     * (providers refuse embedded pages); Supabase then returns to the app through the
+     * io.github.jonathanjiwu.novelarchitect://login-callback link (see AndroidManifest.xml).
+     */
+    @PluginMethod
+    public void openExternal(PluginCall call) {
+        Uri uri = Uri.parse(call.getString("url", ""));
+        String scheme = uri.getScheme();
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            call.reject("Only web addresses can be opened.");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+        intent.addCategory(Intent.CATEGORY_BROWSABLE);
+        try {
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (ActivityNotFoundException error) {
+            call.reject("No browser is installed to sign in with.");
+        }
     }
 
     /** Colors the window behind the page and picks light or dark status and navigation bar icons. */

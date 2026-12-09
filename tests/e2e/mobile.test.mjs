@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium, devices } from "playwright";
-import { launchBrowser, startStaticServer, toastText, waitForSaved } from "./harness.mjs";
+import { launchBrowser, nativeShim, startStaticServer, toastText, waitForSaved } from "./harness.mjs";
 
 let server;
 let browser;
@@ -27,58 +27,6 @@ after(async () => {
 const { defaultBrowserType, ...PHONE } = devices["Pixel 7"];
 const SMALL_PHONE = { ...PHONE, viewport: { width: 360, height: 640 }, screen: { width: 360, height: 640 }, deviceScaleFactor: 2 };
 const { defaultBrowserType: tabletBrowser, ...TABLET } = devices["Galaxy Tab S4 landscape"];
-
-/* Stands in for Capacitor's bridge: records native calls and lets a test fire App events. */
-function nativeShim() {
-  const listeners = {};
-  const calls = [];
-  const record = (name, options) => calls.push({ name, options: JSON.parse(JSON.stringify(options || {})) });
-  window.__native = {
-    calls,
-    fire(event, data) {
-      (listeners[event] || []).forEach((callback) => callback(data || {}));
-    },
-  };
-  window.Capacitor = {
-    isNativePlatform: () => true,
-    getPlatform: () => "android",
-    Plugins: {
-      App: {
-        addListener(event, callback) {
-          (listeners[event] = listeners[event] || []).push(callback);
-          return { remove() {} };
-        },
-        minimizeApp() {
-          record("minimizeApp", { status: document.querySelector("#save-state").textContent.trim() });
-          return Promise.resolve();
-        },
-        exitApp() {
-          record("exitApp");
-          return Promise.resolve();
-        },
-        getInfo: () => Promise.resolve({ name: "Novel Architect", id: "io.github.jonathanjiwu.novelarchitect", build: "1", version: "1.1.0" }),
-      },
-      NovelArchitect: {
-        saveText(options) {
-          record("saveText", options);
-          return Promise.resolve({ saved: true, uri: "content://downloads/novel-writing-plan.md" });
-        },
-        print(options) {
-          record("print", {
-            ...options,
-            printing: document.body.classList.contains("printing-plan"),
-            view: document.querySelector("#print-view").textContent,
-          });
-          return Promise.resolve();
-        },
-        setAppearance(options) {
-          record("setAppearance", options);
-          return Promise.resolve();
-        },
-      },
-    },
-  };
-}
 
 async function openPhone({ device = PHONE, native = false } = {}) {
   const context = await browser.newContext({ ...device, acceptDownloads: true });

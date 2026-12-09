@@ -26,6 +26,7 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 ## Built for the messy beginning
 
 - **Start right away**: no account needed. Your work is saved in this browser, and you can sign in whenever you like; everything you wrote comes with you
+- **Sync with an account, for free**: with a free Supabase project, the website and the Android app offer sign-in with email, a sign-in link, Google, or GitHub, and keep each person's project in sync across devices (see [Accounts and cloud sync](#accounts-and-cloud-sync-for-the-website-and-the-app))
 - **Write at length**: answer fields grow as you type, and any answer, idea, or note opens in a full-screen editor with a word count
 - **Plan on your phone**: a phone layout with a menu drawer, large type, and finger-sized controls, plus an [Android app](#android-app) that works offline
 - **Capture ideas quickly** in a categorized idea inbox, and re-file them later
@@ -43,8 +44,8 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 
 | | Where projects are stored | Accounts | Use it for |
 |---|---|---|---|
-| [Live demo](https://jonathanjiwu.github.io/novel_planner/) (GitHub Pages) | This browser only (IndexedDB) | Optional local profiles in this browser | Trying the planner |
-| [Android app](#android-app) | This phone only | Optional local profiles on the phone | Planning anywhere, offline |
+| [Live demo](https://jonathanjiwu.github.io/novel_planner/) (GitHub Pages) | This browser (IndexedDB); with [accounts set up](#accounts-and-cloud-sync-for-the-website-and-the-app), the person's account | Optional: profiles in this browser, or accounts (email, Google, GitHub) through a free Supabase project | Trying the planner, or using it anywhere |
+| [Android app](#android-app) | This phone; with accounts set up, the person's account (synced, and usable offline) | Same as the website | Planning anywhere, offline |
 | `python web_app.py` | `novel_project.json` on your computer | None (single user) | Personal use on your own machine |
 | `uvicorn app:app` | Your account (SQLite or Supabase); this browser until you sign in | Optional real accounts | Anything shared or used across devices |
 
@@ -56,7 +57,38 @@ Anyone can start planning immediately; the project is saved in this browser. The
 
 Projects saved by the first version of the demo are restored automatically (a backup copy stays in the browser's storage).
 
+Once [accounts are set up](#accounts-and-cloud-sync-for-the-website-and-the-app), the same site offers real accounts instead of profiles: no server of ours is involved.
+
 Publishing: pushes to `main` run [`deploy.yml`](.github/workflows/deploy.yml), which runs the full test suite, builds the static site, deploys it to GitHub Pages, and smoke-tests the live URL. (Repository **Settings › Pages › Build and deployment** must be set to **GitHub Actions**.)
+
+### Accounts and cloud sync for the website and the app
+
+The website and the Android app can use a free [Supabase](https://supabase.com) project directly for accounts and storage; no server of ours runs anywhere. Until it is set up, they use profiles kept in the browser or on the phone (as the live site does now). With it:
+
+- Planning still starts without an account. Signing in (email and password, a sign-in link by email, Google, or GitHub) moves the work done so far into the account, as described for the account server.
+- Each account has one project, kept in sync across devices. Every save carries the revision it was based on, so a device that fell behind is told and the writer chooses which version to keep.
+- A copy stays on the device, so the project opens and keeps saving offline and syncs when the connection returns. Signing out removes that copy.
+- In the Android app, Google and GitHub sign-in open in the phone's browser (providers do not allow signing in inside apps) and return to the app by the link `io.github.jonathanjiwu.novelarchitect://login-callback`.
+
+Setting it up (about 15 minutes):
+
+1. Create a project on the [Supabase free plan](https://supabase.com/pricing) (50,000 monthly active users and a 500 MB database; a free project pauses after a week without activity and is restarted from the dashboard).
+2. In the **SQL Editor**, run [`supabase_schema.sql`](supabase_schema.sql). It is safe to run again after upgrading; version 1.2 adds the `save_my_project` and `load_my_project` functions the website and app use.
+3. Under **Authentication › URL Configuration**, set the Site URL to `https://jonathanjiwu.github.io/novel_planner/` and add these Redirect URLs: `https://jonathanjiwu.github.io/novel_planner/` and `io.github.jonathanjiwu.novelarchitect://login-callback`.
+4. Email sign-in works at once. Keep **Confirm email** on; for more than a few emails an hour, add your own SMTP server under **Authentication › Emails**.
+5. To offer GitHub, create an OAuth App (GitHub **Settings › Developer settings › OAuth Apps**) with the callback URL `https://<project-ref>.supabase.co/auth/v1/callback`, then enter its client ID and secret under **Authentication › Sign In / Providers › GitHub**. For Google, create an OAuth client of type *Web application* in the Google Cloud console with the same redirect URI and enter it under **Google**.
+6. From **Project Settings › API Keys**, copy the project URL and the **publishable** key (or the legacy `anon` key; never a secret or `service_role` key) into [`web/supabase-config.json`](web/supabase-config.json):
+
+   ```json
+   {
+     "supabase_url": "https://<project-ref>.supabase.co",
+     "supabase_anon_key": "sb_publishable_...",
+     "oauth_providers": "github,google"
+   }
+   ```
+
+   `oauth_providers` lists the buttons to show (`google`, `github`, `apple`, `facebook`); leave it empty for email only. The publishable key is meant to be public: Row Level Security and the two database functions keep every account to its own project.
+7. Push to `main`: the website redeploys with accounts on. Rebuild the APK (see [Build it yourself](#build-it-yourself)) so the app includes the same file.
 
 ### Single-user local server
 
@@ -110,7 +142,7 @@ Behind Render's proxy all requests can appear to come from a few addresses, whic
 
 #### Using Supabase instead of SQLite
 
-1. Create a Supabase project and run [`supabase_schema.sql`](supabase_schema.sql) in the SQL editor. The script is idempotent: run it again after upgrading Novel Architect (version 1.1 adds the `revision` column and its trigger).
+1. Create a Supabase project and run [`supabase_schema.sql`](supabase_schema.sql) in the SQL editor. The script is idempotent: run it again after upgrading Novel Architect (version 1.1 adds the `revision` column and its trigger; 1.2 adds the functions used by the website and the app without a server).
 2. Configure Auth providers and redirect URLs; use a real SMTP provider for confirmation and magic-link emails. Keep **Confirm email** enabled, since administrator access is granted by email address.
 3. For each OAuth provider, add `https://<project-ref>.supabase.co/auth/v1/callback` as the callback URL, and add `PUBLIC_APP_URL` under **Authentication › URL Configuration**.
 4. Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` (server only), and `PUBLIC_APP_URL`.
@@ -134,7 +166,7 @@ To update, install a newer APK over the old one; your work stays. (Updates must 
 ### What it does
 
 - The same planner as the website, laid out for phones: a menu drawer for stages and settings, large type, finger-sized controls, and Android's Back button (it closes the editor, menu, or dialog, steps back through the pages you visited, then leaves the app).
-- Works offline with no account and no server: nothing leaves the phone. Optional profiles (menu › **Profiles**) keep separate projects for people who share a phone.
+- Works offline with no account and no server: nothing leaves the phone. Optional profiles (menu › **Profiles**) keep separate projects for people who share a phone. With [accounts set up](#accounts-and-cloud-sync-for-the-website-and-the-app), the menu offers **Sign in** instead (email, sign-in link, Google, GitHub), and the project syncs with the website and other devices while staying usable offline.
 - Long writing: answer fields grow as you type, and **⤢ Write in full screen** opens any answer, idea, or the capture box in a full-screen editor above the keyboard.
 - Saving, page by page: each field is stored on the phone the moment you type it, and the project saves within half a second, at once when you change pages, when the app goes to the background, and before Back leaves the app. If Android stops the app before a save finishes, the next start restores what you typed (an older draft never overwrites newer work; it is kept as material to review).
 - **Export writing plan** opens Android's save screen (Downloads, Drive, …); **Print or save as PDF** opens Android's print screen, which offers **Save as PDF**.
@@ -176,6 +208,8 @@ npm test                            # browser-logic unit tests + end-to-end jour
 
 The end-to-end suite starts real servers (local, account-based, and the static Pages build) and drives Chromium through the main journeys: autosave and reload, imports, conflicts between tabs, sign-in and sign-out, expired sessions, administration, exports, themes, and the phone layout. Set `PYTHON` if your Python interpreter is not `python3`.
 
+`tests/e2e/cloud.test.mjs` runs the website and the Android app with accounts turned on against [`tests/e2e/fake-supabase.mjs`](tests/e2e/fake-supabase.mjs), a stand-in for Supabase's Auth and database API: signing up and in, Google/GitHub sign-in (completed and cancelled), sign-in and confirmation links, syncing and conflicts between two devices, privacy between accounts, expired sessions, offline use, and the Android app's browser sign-in. The database functions themselves are tested on PostgreSQL by `tests/test_supabase_schema.py`.
+
 `tests/e2e/mobile.test.mjs` runs the static build (the files the Android app packages) on emulated phones (Pixel 7 and a 360 × 640 screen): text sizes and touch targets on every page, the menu drawer, long answers and the full-screen editor, saving on page changes and when the app is hidden, recovery after the renderer is killed mid-save, and a full close-and-reopen with a persistent browser profile. With Capacitor's bridge simulated in the page, it also checks the Android Back button, pause saving, export through the save screen, and printing.
 
 `tests/test_supabase_schema.py` applies the Supabase schema to a real PostgreSQL database when `NOVEL_PLANNER_TEST_POSTGRES_DSN` is set (CI provides one).
@@ -191,7 +225,7 @@ The end-to-end suite starts real servers (local, account-based, and the static P
 - [`auth.py`](auth.py), [`auth_store.py`](auth_store.py): sessions, built-in accounts, migrations
 - [`store.py`](store.py): project storage (SQLite or Supabase)
 - [`manage.py`](manage.py): operator commands
-- [`web/`](web/): browser application (`app.js`, `planner-logic.js`, `styles.css`) and static data; also the Android app's content
+- [`web/`](web/): browser application (`app.js`, `planner-logic.js`, `styles.css`) and static data; also the Android app's content. [`web/supabase-config.json`](web/supabase-config.json) turns on accounts; [`web/vendor/`](web/vendor/) holds the Supabase client library
 - [`android/`](android/), [`capacitor.config.json`](capacitor.config.json): the Android app (Capacitor project); [`releases/`](releases/): the built APK
 - [`scripts/android-assets.mjs`](scripts/android-assets.mjs): generates the Android icons and splash screen
 - [`fonts/`](fonts/): DejaVu Sans for PDF exports (see `fonts/LICENSE-DejaVu.txt`)

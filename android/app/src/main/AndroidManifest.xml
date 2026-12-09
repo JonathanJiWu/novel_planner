@@ -26,6 +26,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- Supabase sends the browser back here after signing in to an account (web/app.js, NATIVE_AUTH_CALLBACK). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="io.github.jonathanjiwu.novelarchitect" android:host="login-callback" />
+            </intent-filter>
+
         </activity>
 
         <provider

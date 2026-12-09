@@ -575,6 +575,30 @@
     return result;
   }
 
+  // --- Sign-in links (accounts through Supabase) -------------------------------
+
+  /*
+   * Read the address a sign-in returns to: `page` itself followed by ?code=…
+   * (and Supabase's sb_flow_id), or ?error=…/#error=… when it failed. Returns
+   * { code, flowId, error }, or null when `url` is not a return to `page`.
+   */
+  function parseAuthCallback(url, page) {
+    if (typeof url !== "string" || typeof page !== "string" || !page || !url.startsWith(page)) return null;
+    const rest = url.slice(page.length);
+    if (rest && !/^\/?[?#]/.test(rest) && rest !== "/") return null;
+    const hashAt = rest.indexOf("#");
+    const query = (hashAt >= 0 ? rest.slice(0, hashAt) : rest).replace(/^\/?\??/, "");
+    const fragment = hashAt >= 0 ? rest.slice(hashAt + 1) : "";
+    const params = new URLSearchParams(query);
+    const hashParams = new URLSearchParams(fragment);
+    const pick = (name) => params.get(name) || hashParams.get(name) || "";
+    return {
+      code: params.get("code") || "",
+      flowId: params.get("sb_flow_id") || "",
+      error: pick("error_description") || pick("error"),
+    };
+  }
+
   return Object.freeze({
     LIMITS,
     DEFAULT_TITLE,
@@ -616,5 +640,6 @@
     stableHash,
     draftFieldValue,
     reconcileDrafts,
+    parseAuthCallback,
   });
 });

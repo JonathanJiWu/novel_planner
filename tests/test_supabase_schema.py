@@ -6,6 +6,7 @@ replaced by a minimal stand-in with the pieces the schema uses.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import uuid
@@ -151,3 +152,81 @@ def test_signed_in_users_get_only_the_grants_the_app_needs(database):
     assert "permission denied" in run_failing(database, as_user(ALICE, "select * from public.projects", role="anon"))
     # The server's service role can list and delete projects for the Database admin page.
     psql("begin; set local role service_role; select count(*) from public.projects; commit;", database)
+
+
+# --- Saving straight from the website or the Android app (no server) ---------------
+
+
+def sql_text(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def save_call(revision: int, title: str, data: dict) -> str:
+    return f"public.save_my_project({revision}, {sql_text(title)}, {sql_text(json.dumps(data))}::jsonb)"
+
+
+def rpc(database: str, user_id: str, call: str, role: str = "authenticated"):
+    """Call a function the way PostgREST does for a signed-in user; returns its JSON result."""
+    rows = psql(as_user(user_id, f"select coalesce(({call})::text, 'null')", role), database)
+    return json.loads(rows[-1])
+
+
+def test_browser_saves_are_atomic_and_refuse_stale_revisions(database):
+    apply_schema(database)
+    apply_schema(database)
+    psql(f"insert into auth.users (id, email) values ('{ALICE}', 'alice@example.com')", database)
+    assert rpc(database, ALICE, "public.load_my_project()") is None
+
+    first = rpc(database, ALICE, save_call(0, "First", {"title": "First", "answers": {"story_seed": "A lighthouse"}}))
+    assert first["ok"] is True
+    assert first["project"]["revision"] == 1
+    assert first["project"]["owner_id"] == ALICE
+    assert first["project"]["data"] == {"title": "First", "answers": {"story_seed": "A lighthouse"}}
+
+    second = rpc(database, ALICE, save_call(1, "Second", {"title": "Second"}))
+    assert second["ok"] is True and second["project"]["revision"] == 2
+
+    # A tab or device still on revision 1 is refused and told what is stored now.
+    stale = rpc(database, ALICE, save_call(1, "Stale", {"title": "Stale"}))
+    assert stale == {"ok": False, "project": second["project"]}
+    # A second "first save" (another device that never loaded the project) is refused too.
+    again = rpc(database, ALICE, save_call(0, "Again", {"title": "Again"}))
+    assert again["ok"] is False and again["project"]["title"] == "Second"
+
+    stored = rpc(database, ALICE, "public.load_my_project()")
+    assert (stored["title"], stored["revision"], stored["data"]) == ("Second", 2, {"title": "Second"})
+
+
+def test_browser_functions_only_reach_the_callers_own_project(database):
+    apply_schema(database)
+    psql(f"insert into auth.users (id, email) values ('{ALICE}', 'alice@example.com'), ('{BOB}', 'bob@example.com')", database)
+    rpc(database, ALICE, save_call(0, "Alice's novel", {"title": "Alice's novel"}))
+
+    assert rpc(database, BOB, "public.load_my_project()") is None
+    # Bob cannot update Alice's row, even with her revision number: he has no project yet.
+    assert rpc(database, BOB, save_call(1, "Hijacked", {"title": "Hijacked"})) == {"ok": False, "project": None}
+    bob = rpc(database, BOB, save_call(0, "Bob's novel", {"title": "Bob's novel"}))
+    assert bob["ok"] is True and bob["project"]["owner_id"] == BOB
+    assert rpc(database, ALICE, "public.load_my_project()")["title"] == "Alice's novel"
+
+    # Visitors who are not signed in cannot call either function.
+    assert "permission denied" in run_failing(database, as_user(ALICE, f"select {save_call(0, 'x', {})}", role="anon"))
+    assert "permission denied" in run_failing(database, as_user(ALICE, "select public.load_my_project()", role="anon"))
+    # A signed-in role without a user is refused with a clear message.
+    assert "Sign in to save your project." in run_failing(database, as_user("", f"select {save_call(0, 'x', {})}"))
+
+
+def test_browser_saves_enforce_the_project_limits(database):
+    apply_schema(database)
+    psql(f"insert into auth.users (id, email) values ('{ALICE}', 'alice@example.com')", database)
+    for call, message in [
+        (save_call(0, "x" * 201, {}), "The project name must have 1 to 200 characters."),
+        (save_call(0, "   ", {}), "The project name must have 1 to 200 characters."),
+        ("public.save_my_project(0, 'Title', '[]'::jsonb)", "The project must be a JSON object."),
+        (
+            "public.save_my_project(0, 'Title', jsonb_build_object('materials', repeat('a', 2000001)))",
+            "The project is larger than 2 MB.",
+        ),
+    ]:
+        assert message in run_failing(database, as_user(ALICE, f"select {call}"))
+    assert rpc(database, ALICE, "public.load_my_project()") is None

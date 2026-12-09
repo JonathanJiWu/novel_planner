@@ -71,7 +71,9 @@ def test_auth_frontend_contains_password_and_all_supported_providers():
     assert "signInWithPassword" in javascript
     assert "signUp" in javascript
     assert "signInWithOAuth" in javascript
-    assert "detectSessionInUrl: true" in javascript
+    # Web pages finish OAuth and email-link sign-ins from the address; the Android app handles its links itself.
+    assert "detectSessionInUrl: !Native.isNative" in javascript
+    assert "exchangeCodeForSession" in javascript
 
 
 def test_static_github_pages_auth_fallback_is_complete():

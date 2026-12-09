@@ -1,0 +1,6 @@
+{
+  "about": "Accounts for the website and the Android app. Leave supabase_url empty for on-device profiles only. See README, 'Accounts and cloud sync'.",
+  "supabase_url": "",
+  "supabase_anon_key": "",
+  "oauth_providers": ""
+}

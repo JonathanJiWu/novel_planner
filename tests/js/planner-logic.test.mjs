@@ -266,3 +266,23 @@ test("a deleted answer is a draft too, and a brand-new project accepts drafts ty
   assert.equal(Logic.draftFieldValue(fresh, "idea:missing"), undefined);
   assert.equal(Logic.draftFieldValue(fresh, "answer:anything"), "");
 });
+
+// --- Sign-in links -------------------------------------------------------------
+
+test("sign-in returns are read from the query or the fragment, and only for the expected address", () => {
+  const app = "io.github.jonathanjiwu.novelarchitect://login-callback";
+  assert.deepEqual(Logic.parseAuthCallback(`${app}?code=abc123`, app), { code: "abc123", flowId: "", error: "" });
+  assert.deepEqual(Logic.parseAuthCallback(`${app}?code=abc&sb_flow_id=f1`, app), { code: "abc", flowId: "f1", error: "" });
+  assert.equal(Logic.parseAuthCallback(`${app}#error=access_denied&error_description=User+cancelled`, app).error, "User cancelled");
+  assert.equal(Logic.parseAuthCallback(`${app}?error=server_error`, app).error, "server_error", "falls back to the error code");
+  assert.equal(Logic.parseAuthCallback(`${app}-evil?code=1`, app), null, "a look-alike address is ignored");
+  assert.equal(Logic.parseAuthCallback("https://example.com/?code=1", app), null);
+  assert.equal(Logic.parseAuthCallback(undefined, app), null);
+
+  const page = "https://writer.github.io/novel_planner/";
+  assert.deepEqual(Logic.parseAuthCallback(page, page), { code: "", flowId: "", error: "" }, "a plain visit is not an error");
+  assert.equal(
+    Logic.parseAuthCallback(`${page}?error=access_denied&error_description=Email%20link%20is%20invalid`, page).error,
+    "Email link is invalid",
+  );
+});

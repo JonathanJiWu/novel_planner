@@ -69,7 +69,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Novel Architect", version="1.1", lifespan=lifespan)
+app = FastAPI(title="Novel Architect", version="1.2", lifespan=lifespan)
 
 
 def content_security_policy() -> str:

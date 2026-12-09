@@ -203,3 +203,61 @@ export async function pdfText(buffer) {
   }
   return text;
 }
+
+/** Stands in for the Android app's Capacitor bridge: records native calls and lets a test fire App events. */
+export function nativeShim() {
+  const listeners = {};
+  const calls = [];
+  const record = (name, options) => calls.push({ name, options: JSON.parse(JSON.stringify(options || {})) });
+  window.__native = {
+    calls,
+    fire(event, data) {
+      (listeners[event] || []).forEach((callback) => callback(data || {}));
+    },
+  };
+  window.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: {
+      App: {
+        addListener(event, callback) {
+          (listeners[event] = listeners[event] || []).push(callback);
+          return { remove() {} };
+        },
+        minimizeApp() {
+          record("minimizeApp", { status: document.querySelector("#save-state").textContent.trim() });
+          return Promise.resolve();
+        },
+        exitApp() {
+          record("exitApp");
+          return Promise.resolve();
+        },
+        getInfo: () => Promise.resolve({ name: "Novel Architect", id: "io.github.jonathanjiwu.novelarchitect", build: "1", version: "1.1.0" }),
+        // The link that started the app (a test sets window.__launchUrl before the page loads).
+        getLaunchUrl: () => Promise.resolve(window.__launchUrl ? { url: window.__launchUrl } : undefined),
+      },
+      NovelArchitect: {
+        saveText(options) {
+          record("saveText", options);
+          return Promise.resolve({ saved: true, uri: "content://downloads/novel-writing-plan.md" });
+        },
+        print(options) {
+          record("print", {
+            ...options,
+            printing: document.body.classList.contains("printing-plan"),
+            view: document.querySelector("#print-view").textContent,
+          });
+          return Promise.resolve();
+        },
+        setAppearance(options) {
+          record("setAppearance", options);
+          return Promise.resolve();
+        },
+        openExternal(options) {
+          record("openExternal", options);
+          return Promise.resolve();
+        },
+      },
+    },
+  };
+}

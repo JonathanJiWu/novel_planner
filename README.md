@@ -53,17 +53,16 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 
 **Live website: [https://jonathanjiwu.github.io/novel_planner/](https://jonathanjiwu.github.io/novel_planner/)**
 
-Anyone can start planning immediately; the project is saved in this browser. The demo has no server, so its optional profiles are local too: they keep separate projects for different people using the same browser, don't sync to other devices, and are deleted if the site's data is cleared. Export your plan regularly. **Print or save as PDF** opens the browser's print dialog with a print-ready version of the plan.
+Anyone can start planning immediately; the project is saved in this browser. Signing in is optional: the live site uses this repository's Supabase project ([`web/supabase-config.json`](web/supabase-config.json)), so an account keeps the project in sync across devices (see [Accounts and cloud sync](#accounts-and-cloud-sync-for-the-website-and-the-app)). With that file emptied, the site falls back to profiles kept in this browser only. **Print or save as PDF** opens the browser's print dialog with a print-ready version of the plan.
 
 Projects saved by the first version of the demo are restored automatically (a backup copy stays in the browser's storage).
 
-Once [accounts are set up](#accounts-and-cloud-sync-for-the-website-and-the-app), the same site offers real accounts instead of profiles: no server of ours is involved.
 
 Publishing: pushes to `main` run [`deploy.yml`](.github/workflows/deploy.yml), which runs the full test suite, builds the static site, deploys it to GitHub Pages, and smoke-tests the live URL. (Repository **Settings › Pages › Build and deployment** must be set to **GitHub Actions**.)
 
 ### Accounts and cloud sync for the website and the app
 
-The website and the Android app can use a free [Supabase](https://supabase.com) project directly for accounts and storage; no server of ours runs anywhere. Until it is set up, they use profiles kept in the browser or on the phone (as the live site does now). With it:
+The website and the Android app can use a free [Supabase](https://supabase.com) project directly for accounts and storage; no server of ours runs anywhere. Without one (an empty `web/supabase-config.json`), they use profiles kept in the browser or on the phone. With it:
 
 - Planning still starts without an account. Signing in (email and password, a sign-in link by email, Google, or GitHub) moves the work done so far into the account, as described for the account server.
 - Each account has one project, kept in sync across devices. Every save carries the revision it was based on, so a device that fell behind is told and the writer chooses which version to keep.
@@ -75,7 +74,7 @@ Setting it up (about 15 minutes):
 1. Create a project on the [Supabase free plan](https://supabase.com/pricing) (50,000 monthly active users and a 500 MB database; a free project pauses after a week without activity and is restarted from the dashboard).
 2. In the **SQL Editor**, run [`supabase_schema.sql`](supabase_schema.sql). It is safe to run again after upgrading; version 1.2 adds the `save_my_project` and `load_my_project` functions the website and app use.
 3. Under **Authentication › URL Configuration**, set the Site URL to `https://jonathanjiwu.github.io/novel_planner/` and add these Redirect URLs: `https://jonathanjiwu.github.io/novel_planner/` and `io.github.jonathanjiwu.novelarchitect://login-callback`.
-4. Email sign-in works at once. Keep **Confirm email** on; for more than a few emails an hour, add your own SMTP server under **Authentication › Emails**.
+4. Email: Supabase's built-in email service only delivers to members of your Supabase organization's team, at most 2 emails an hour; anyone else who signs up or asks for a sign-in link is told the site can't send them email yet. To open email sign-up to everyone, add an SMTP service (for example Resend, Brevo, or Amazon SES, which have free tiers) under **Authentication › Emails › SMTP Settings**, and keep **Confirm email** on. Google and GitHub sign-in need no email at all.
 5. To offer GitHub, create an OAuth App (GitHub **Settings › Developer settings › OAuth Apps**) with the callback URL `https://<project-ref>.supabase.co/auth/v1/callback`, then enter its client ID and secret under **Authentication › Sign In / Providers › GitHub**. For Google, create an OAuth client of type *Web application* in the Google Cloud console with the same redirect URI and enter it under **Google**.
 6. From **Project Settings › API Keys**, copy the project URL and the **publishable** key (or the legacy `anon` key; never a secret or `service_role` key) into [`web/supabase-config.json`](web/supabase-config.json):
 
@@ -87,7 +86,7 @@ Setting it up (about 15 minutes):
    }
    ```
 
-   `oauth_providers` lists the buttons to show (`google`, `github`, `apple`, `facebook`); leave it empty for email only. The publishable key is meant to be public: Row Level Security and the two database functions keep every account to its own project.
+   Leave `oauth_providers` empty to show a button for each provider turned on in the Supabase dashboard (`google`, `github`, `apple`, `facebook`): turning one on later needs no change to the site or the app. Or list the ones to show, such as `"github,google"`. The publishable key is meant to be public: Row Level Security and the two database functions keep every account to its own project.
 7. Push to `main`: the website redeploys with accounts on. Rebuild the APK (see [Build it yourself](#build-it-yourself)) so the app includes the same file.
 
 ### Single-user local server

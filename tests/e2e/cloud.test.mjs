@@ -31,10 +31,10 @@ const { defaultBrowserType, ...PHONE } = devices["Pixel 7"];
 const APP_CALLBACK = "io.github.jonathanjiwu.novelarchitect://login-callback";
 
 /* A browser profile whose copy of the site is configured for the stand-in Supabase project. */
-async function cloudContext(options = {}) {
+async function cloudContext(options = {}, { providers = "github,google" } = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, ...options });
   await context.route("**/supabase-config.json", (route) => route.fulfill({
-    json: { supabase_url: supabase.url, supabase_anon_key: "test-publishable-key", oauth_providers: "github,google" },
+    json: { supabase_url: supabase.url, supabase_anon_key: "test-publishable-key", oauth_providers: providers },
   }));
   return context;
 }
@@ -348,4 +348,52 @@ test("in the Android app, a sign-in link that starts the app finishes signing in
   assert.equal(await page.isVisible("#auth-dialog"), false, "no error about an old sign-in code");
   assert.deepEqual(page.errors, []);
   await context.close();
+});
+
+test("with no providers in the config, the sign-in buttons follow what is turned on in Supabase", async () => {
+  const context = await cloudContext({}, { providers: "" });
+  try {
+    supabase.providers = ["github"];
+    const page = await open(context);
+    await page.click("#login-button");
+    await page.waitForSelector('[data-provider="github"]', { state: "visible" });
+    assert.equal(await page.isVisible('[data-provider="google"]'), false);
+
+    // Turning Google on in the dashboard needs no change to the site or the app.
+    supabase.providers = ["github", "google"];
+    await page.reload();
+    await waitForSaved(page);
+    await page.click("#login-button");
+    await page.waitForSelector('[data-provider="google"]', { state: "visible" });
+    assert.equal(await page.isVisible('[data-provider="github"]'), true);
+    assert.deepEqual(page.errors, []);
+  } finally {
+    supabase.providers = ["github", "google"];
+    await context.close();
+  }
+});
+
+test("when Supabase's built-in email cannot reach an address, sign-up says so in plain words", async () => {
+  supabase.autoconfirm = false;
+  supabase.deliverableEmails = ["owner@example.com"];
+  const context = await cloudContext();
+  try {
+    const page = await open(context);
+    await page.click("#login-button");
+    await page.fill("#auth-email", "reader@example.com");
+    await page.fill("#auth-password", PASSWORD);
+    await page.click("#sign-up");
+    await page.waitForFunction(() => document.querySelector("#auth-message").classList.contains("error"));
+    assert.equal(
+      await page.textContent("#auth-message"),
+      "This site can't send sign-up or sign-in emails to that address yet. Sign in with Google or GitHub, or keep planning without an account: your work stays saved in this browser.",
+    );
+    await page.click("#magic-link");
+    await page.waitForFunction(() => /can't send sign-up or sign-in emails/.test(document.querySelector("#auth-message").textContent));
+    assert.equal(await statusText(page), "Saved in this browser", "planning carries on without an account");
+  } finally {
+    supabase.autoconfirm = true;
+    supabase.deliverableEmails = null;
+    await context.close();
+  }
 });

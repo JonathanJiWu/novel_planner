@@ -2200,6 +2200,22 @@ async function builtinAuth(path, { email, password }) {
   return result.user;
 }
 
+/* Supabase's messages, in plain words where its email limits are the cause. */
+function authErrorMessage(error) {
+  const code = String((error && (error.code || error.error_code)) || "");
+  const where = Native.isNative ? "on this device" : "in this browser";
+  const others = visibleProviderNames();
+  const instead = others ? ` Sign in with ${others}, or keep planning without an account: your work stays saved ${where}.` : ` You can keep planning without an account: your work stays saved ${where}.`;
+  if (code === "email_address_not_authorized") return `This site can't send sign-up or sign-in emails to that address yet.${instead}`;
+  if (code === "over_email_send_rate_limit") return `This site has sent too many emails in the last hour. Try again later.${instead}`;
+  return (error && error.message) || "Something went wrong. Try again.";
+}
+
+function visibleProviderNames() {
+  const names = Array.from(document.querySelectorAll("[data-provider]")).filter((button) => !button.hidden).map((button) => button.textContent.trim());
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}` : names[0] || "";
+}
+
 function supabaseUnavailable() {
   if (!usesSupabase() || session.supabase) return false;
   setAuthMessage("Sign-in is unavailable right now because the authentication library could not be loaded. Your work is still saved in this browser.", true);
@@ -2222,7 +2238,7 @@ async function handleSignIn(event) {
       await completeSignIn(await builtinAuth("/api/auth/login", { email, password }));
     } else if (usesSupabase()) {
       const { error } = await session.supabase.auth.signInWithPassword({ email, password });
-      if (error) setAuthMessage(error.message, true);
+      if (error) setAuthMessage(authErrorMessage(error), true);
     }
   } catch (error) {
     setAuthMessage(error.message || "Could not sign in.", true);
@@ -2244,7 +2260,7 @@ async function handleRegister() {
       await completeSignIn(await builtinAuth("/api/auth/register", { email, password }));
     } else if (usesSupabase()) {
       const { data, error } = await session.supabase.auth.signUp({ email, password, options: { emailRedirectTo: session.authRedirectUrl } });
-      if (error) setAuthMessage(error.message, true);
+      if (error) setAuthMessage(authErrorMessage(error), true);
       // With email confirmation off, the account is signed in at once (and the dialog closes).
       else if (!data || !data.session) {
         setAuthMessage(`Account created. Check your email to confirm it, then sign in. Your work stays saved ${Native.isNative ? "on this device" : "in this browser"} meanwhile.`);
@@ -2264,7 +2280,7 @@ async function handleMagicLink() {
   if (supabaseUnavailable()) return;
   try {
     const { error } = await session.supabase.auth.signInWithOtp({ email, options: { emailRedirectTo: session.authRedirectUrl } });
-    setAuthMessage(error ? error.message : `Sign-in link sent. Open it on this ${Native.isNative ? "device" : "device and browser"}; your work stays saved here meanwhile.`, Boolean(error));
+    setAuthMessage(error ? authErrorMessage(error) : `Sign-in link sent. Open it on this ${Native.isNative ? "device" : "device and browser"}; your work stays saved here meanwhile.`, Boolean(error));
   } catch (error) {
     setAuthMessage(error.message || "Could not send the magic link.", true);
   }
@@ -2662,10 +2678,9 @@ async function initializeSupabase(config) {
   session.authRedirectUrl = Native.isNative
     ? NATIVE_AUTH_CALLBACK
     : config.public_app_url || `${window.location.origin}${window.location.pathname}`;
-  const providers = String(config.oauth_providers || "").split(",").map((provider) => provider.trim()).filter(Boolean);
-  document.querySelectorAll("[data-provider]").forEach((button) => {
-    button.hidden = !providers.includes(button.dataset.provider);
-  });
+  showProviders(String(config.oauth_providers || "").split(","));
+  // Unless the config names them, offer the providers turned on in the Supabase dashboard.
+  if (cloud && !String(config.oauth_providers || "").trim()) detectProviders(config);
   // A sign-in that came back with an error (for example, cancelled at the provider).
   const returnedError = Native.isNative ? "" : takeAuthCallbackError();
   try {
@@ -2715,6 +2730,27 @@ async function initializeSupabase(config) {
   }
   session.user = user;
   await startAccountSession();
+}
+
+function showProviders(names) {
+  const providers = names.map((provider) => String(provider).trim()).filter(Boolean);
+  document.querySelectorAll("[data-provider]").forEach((button) => {
+    button.hidden = !providers.includes(button.dataset.provider);
+  });
+}
+
+/* Ask Supabase which sign-in providers are on (its public settings), so the buttons follow the dashboard. */
+async function detectProviders(config) {
+  try {
+    const response = await fetch(`${config.supabase_url}/auth/v1/settings`, { headers: { apikey: config.supabase_anon_key }, cache: "no-store" });
+    if (!response.ok) return;
+    const settings = await response.json();
+    const external = (settings && settings.external) || {};
+    showProviders(Object.keys(external).filter((provider) => external[provider] === true));
+  } catch (error) {
+    // Offline: email sign-in stays available; the buttons appear on the next start.
+    console.error(error);
+  }
 }
 
 /* Remove an OAuth or email-link error from the address and return its message. */

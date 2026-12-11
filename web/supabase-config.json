@@ -1,6 +1,6 @@
 {
-  "about": "Accounts for the website and the Android app. Leave supabase_url empty for on-device profiles only. See README, 'Accounts and cloud sync'.",
-  "supabase_url": "",
-  "supabase_anon_key": "",
+  "about": "Accounts for the website and the Android app (Supabase). Empty supabase_url: on-device profiles only. Empty oauth_providers: offer the sign-in providers turned on in the Supabase dashboard. The publishable key is meant to be public. See README, 'Accounts and cloud sync'.",
+  "supabase_url": "https://monfheangyxtaaaygzeu.supabase.co",
+  "supabase_anon_key": "sb_publishable_uo9yShLnOCPQ_k_mIyp9og_ZeLF8j4W",
   "oauth_providers": ""
 }

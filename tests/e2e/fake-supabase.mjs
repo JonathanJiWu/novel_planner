@@ -21,7 +21,8 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
   const revoked = new Set(); // user ids whose access tokens are refused
   const mail = []; // { email, type, link }
   const calls = []; // { method, path }
-  const fake = { autoconfirm: true, users, projects, mail, calls };
+  // deliverableEmails: like Supabase's built-in email, which only reaches the project's own team.
+  const fake = { autoconfirm: true, providers: [...providers], deliverableEmails: null, users, projects, mail, calls };
 
   const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const now = () => Math.floor(Date.now() / 1000);
@@ -91,6 +92,10 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
     return `${base}${separator}${new URLSearchParams(params)}`;
   }
 
+  function refusesEmailTo(email) {
+    return Array.isArray(fake.deliverableEmails) && !fake.deliverableEmails.includes(email);
+  }
+
   function mailLink(user, type, challenge, redirectTo) {
     const token = randomBytes(12).toString("hex");
     linkTokens.set(token, { userId: user.id, challenge, redirectTo });
@@ -131,6 +136,7 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
     if (path === "/auth/v1/signup" && request.method === "POST") {
       if (users.has(body.email) && users.get(body.email).password) return authError(422, "user_already_exists", "User already registered");
       if (!body.password || body.password.length < 6) return authError(422, "weak_password", "Password should be at least 6 characters.");
+      if (!fake.autoconfirm && refusesEmailTo(body.email)) return authError(400, "email_address_not_authorized", "Email address not authorized");
       const user = findOrCreate(body.email, { password: body.password, confirmed: fake.autoconfirm });
       user.password = body.password;
       if (fake.autoconfirm) return [200, session(user)];
@@ -161,6 +167,11 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
       }
       return authError(400, "unsupported_grant_type", "unsupported grant type");
     }
+    if (path === "/auth/v1/settings" && request.method === "GET") {
+      const external = { email: true, phone: false, anonymous_users: false };
+      for (const name of ["apple", "facebook", "github", "gitlab", "google"]) external[name] = fake.providers.includes(name);
+      return [200, { external, disable_signup: false, mailer_autoconfirm: fake.autoconfirm, phone_autoconfirm: false }];
+    }
     if (path === "/auth/v1/user" && request.method === "GET") {
       const user = userFromRequest(request);
       return user ? [200, userJson(user)] : authError(403, "bad_jwt", "invalid JWT");
@@ -174,6 +185,7 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
       return [204, null];
     }
     if (path === "/auth/v1/otp" && request.method === "POST") {
+      if (refusesEmailTo(body.email)) return authError(400, "email_address_not_authorized", "Email address not authorized");
       const user = findOrCreate(body.email);
       mailLink(user, "magiclink", body.code_challenge, query.get("redirect_to"));
       return [200, {}];
@@ -191,7 +203,7 @@ export async function startFakeSupabase({ providers = ["github", "google"] } = {
     }
     if (path === "/auth/v1/authorize" && request.method === "GET") {
       const provider = query.get("provider");
-      if (!providers.includes(provider)) return authError(400, "validation_failed", "Unsupported provider: provider is not enabled");
+      if (!fake.providers.includes(provider)) return authError(400, "validation_failed", "Unsupported provider: provider is not enabled");
       const state = randomUUID();
       oauthStates.set(state, { provider, redirectTo: query.get("redirect_to"), challenge: query.get("code_challenge") });
       return [302, null, `${fake.url}/__provider/${provider}?state=${state}`];

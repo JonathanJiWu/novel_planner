@@ -1,6 +1,6 @@
 // Shared helpers for the browser end-to-end tests: real servers, real browser.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -103,11 +103,18 @@ export async function startAccountServer(extraEnv = {}) {
   return server;
 }
 
-/** The static GitHub Pages build, served under /novel_planner/ like the live site. */
+/**
+ * The static GitHub Pages build, served under /novel_planner/ like the live site.
+ * Accounts are off in this copy (empty supabase-config.json), so tests never reach the
+ * real Supabase project the committed config names; tests/e2e/cloud.test.mjs routes in
+ * its own config for the Supabase stand-in.
+ */
 export async function startStaticServer() {
   const dir = tempDir("static");
   mkdirSync(dir, { recursive: true });
-  symlinkSync(path.join(ROOT, "web"), path.join(dir, "novel_planner"));
+  const site = path.join(dir, "novel_planner");
+  cpSync(path.join(ROOT, "web"), site, { recursive: true });
+  writeFileSync(path.join(site, "supabase-config.json"), JSON.stringify({ supabase_url: "", supabase_anon_key: "", oauth_providers: "" }));
   const server = await startProcess((port) => ["-m", "http.server", String(port), "--bind", "127.0.0.1"], {
     cwd: dir,
     readyPath: "/novel_planner/",

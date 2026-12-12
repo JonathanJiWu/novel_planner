@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url);
 const Logic = require("../../web/planner-logic.js");
 const questions = JSON.parse(readFileSync(new URL("../../web/questions.json", import.meta.url), "utf8"));
 const stages = JSON.parse(readFileSync(new URL("../../web/stages.json", import.meta.url), "utf8"));
+const blueprint = JSON.parse(readFileSync(new URL("../../web/blueprint.json", import.meta.url), "utf8"));
 const essential = questions.filter((question) => question.required);
 
 test("progress counts settled essential decisions", () => {
@@ -104,11 +105,16 @@ test("normalizeTitle and planningLabel", () => {
   assert.equal(Logic.planningLabel("needs_work"), "Needs Work");
 });
 
-test("buildMarkdown keeps multi-line answers inside their list item", () => {
-  const markdown = Logic.buildMarkdown({ ...Logic.emptyProject(), answers: { story_identity: "One\nTwo" } }, questions, stages);
-  assert.ok(markdown.includes("  - One\n    Two\n"));
-  assert.ok(markdown.startsWith("# My Novel\n"));
-  assert.ok(markdown.includes("### Stage J — Continuity & Readiness"));
+test("buildMarkdown arranges the plan as the fourteen-part master blueprint", () => {
+  const markdown = Logic.buildMarkdown({ ...Logic.emptyProject(), answers: { story_identity: "One\nTwo" } }, questions, stages, blueprint);
+  assert.ok(markdown.startsWith("# My Novel\n\n## Project Snapshot\n\n- Premise: One\n  Two\n"));
+  assert.ok(markdown.includes("## 1. Novel identity and premise\n\n### Story seed\n\nNot yet answered.\n\n_Important · Needs Work_\n"));
+  assert.ok(markdown.includes("### Story statement\n\nOne\nTwo\n\n_Essential · Needs Work_\n"));
+  const headings = markdown.split("\n").filter((line) => /^## \d+\. /.test(line));
+  assert.equal(headings.length, 14);
+  assert.equal(headings[13], "## 14. Checklist of requirements before drafting");
+  assert.ok(markdown.indexOf("## 14. Checklist") < markdown.indexOf("## Ready to Write Chapter One?"));
+  assert.ok(markdown.endsWith("\n") && !markdown.endsWith("\n\n"));
 });
 
 test("signing in carries work into an empty account unchanged", () => {
@@ -130,7 +136,9 @@ test("signing in carries work into an empty account unchanged", () => {
   assert.equal(project.materials.length, 1);
   assert.equal(project.theme, "paper");
   assert.equal(project.revision, 3, "the account's revision is kept so the save is conflict-checked");
-  assert.deepEqual(summary, { answersAdded: 1, answersKeptAsMaterial: 0, ideasAdded: 1, materialsAdded: 1, titleUsed: true });
+  assert.deepEqual(summary, {
+    answersAdded: 1, answersKeptAsMaterial: 0, ideasAdded: 1, materialsAdded: 1, alternativesAdded: 0, titleUsed: true,
+  });
 });
 
 test("merging never overwrites the account and never loses the browser's work", () => {
@@ -172,7 +180,9 @@ test("merging the same work twice adds nothing the second time", () => {
   const once = Logic.mergeProjects(account, guest, questions).project;
   const twice = Logic.mergeProjects(once, guest, questions);
   assert.deepEqual(twice.project, once);
-  assert.deepEqual(twice.summary, { answersAdded: 0, answersKeptAsMaterial: 0, ideasAdded: 0, materialsAdded: 0, titleUsed: false });
+  assert.deepEqual(twice.summary, {
+    answersAdded: 0, answersKeptAsMaterial: 0, ideasAdded: 0, materialsAdded: 0, alternativesAdded: 0, titleUsed: false,
+  });
 });
 
 test("hasContent, nextStageIndex, and note categories", () => {
@@ -285,4 +295,308 @@ test("sign-in returns are read from the query or the fragment, and only for the 
     Logic.parseAuthCallback(`${page}?error=access_denied&error_description=Email%20link%20is%20invalid`, page).error,
     "Email link is invalid",
   );
+});
+
+// --- Idea fates, alternatives, consistency checks, and the master blueprint ----
+
+const labelOf = (questionId) => questions.find((question) => question.question_id === questionId).label;
+const checkById = (checkId) => blueprint.checks.find((check) => check.id === checkId);
+
+/* Every essential decision answered and settled, plus the two decisions theme_and_change compares. */
+function settledProject(extra = {}) {
+  const answers = Object.fromEntries(essential.map((question) => [question.question_id, `Answer to ${question.question_id}`]));
+  Object.assign(answers, { core_theme: "Can grief be a form of loyalty?", character_change: "Mara learns to let the dead go." });
+  const states = Object.fromEntries(essential.map((question) => [question.question_id, { planning_level: "essential", certainty: "settled" }]));
+  return { ...Logic.emptyProject(), answers, question_states: states, ...extra };
+}
+
+test("the blueprint sections place every planning question once, and every check compares known decisions", () => {
+  const placed = blueprint.sections.flatMap((section) => section.questions);
+  assert.equal(blueprint.sections.length, 14);
+  assert.deepEqual(blueprint.sections.map((section) => section.number), Array.from({ length: 14 }, (_, index) => index + 1));
+  assert.equal(new Set(placed).size, placed.length, "no question appears twice");
+  const unplaced = questions.map((question) => question.question_id).filter((id) => !placed.includes(id));
+  assert.deepEqual(unplaced, ["readiness_assessment"], "only the readiness assessment lives outside the sections");
+  const known = new Set(questions.map((question) => question.question_id));
+  assert.equal(blueprint.checks.length, 10);
+  blueprint.checks.forEach((check) => {
+    assert.ok(check.questions.length >= 2, `${check.id} compares at least two decisions`);
+    check.questions.forEach((id) => assert.ok(known.has(id), `${check.id} names a known question (${id})`));
+  });
+  questions.forEach((question) => assert.ok(question.label, `${question.question_id} has a short label`));
+});
+
+test("every idea has a fate: unplaced ideas are counted, placed ones say where they went", () => {
+  assert.equal(Logic.ideaFate({}), "open");
+  assert.equal(Logic.ideaFate({ fate: "lost" }), "open");
+  assert.equal(Logic.ideaFate({ fate: "subplot" }), "subplot");
+  assert.deepEqual([...Logic.PLACED_FATES, ...Logic.SET_ASIDE_FATES, "open"].sort(), [...Logic.IDEA_FATES].sort());
+  Logic.IDEA_FATES.forEach((fate) => assert.ok(Logic.IDEA_FATE_LABELS[fate], `${fate} has a label`));
+
+  const project = {
+    ...Logic.emptyProject(),
+    ideas: [
+      { id: "a", text: "A storm", category: "Story" },
+      { id: "b", text: "A ferry", category: "Plot", fate: "open" },
+      { id: "c", text: "A lighthouse log", category: "Plot", fate: "used", question_id: "story_identity" },
+      { id: "d", text: "A cousin", category: "Character", fate: "another_work", question_id: "protagonist" },
+      { id: "e", text: "  A smuggling ring  ", category: "Plot", fate: "subplot", question_id: "subplots" },
+      { id: "f", text: "Bells", category: "World", fate: "adapted", question_id: "no_such_question" },
+    ],
+  };
+  const report = Logic.assess(project, questions, stages, blueprint.checks);
+  assert.equal(report.unplaced_ideas, 2);
+  assert.ok(Logic.readinessMarkdown(report).includes(`\n${Logic.unplacedIdeasLine(2)}\n`));
+  assert.match(Logic.unplacedIdeasLine(1), /^1 idea in your inbox has not been placed yet: use it,/);
+
+  const document = Logic.blueprintDocument(project, questions, stages, blueprint);
+  assert.deepEqual(
+    Object.fromEntries(document.ideas.map((idea) => [idea.id, idea.placed_in])),
+    { a: "", b: "", c: labelOf("story_identity"), d: "", e: labelOf("subplots"), f: "" },
+    "only placed ideas linked to a known question say where they went",
+  );
+  assert.equal(document.ideas.find((idea) => idea.id === "d").fate_label, "Saved for another work");
+  assert.deepEqual(document.sections.find((section) => section.id === "integration").subplot_ideas, ["A smuggling ring"]);
+
+  const markdown = Logic.buildMarkdown(project, questions, stages, blueprint);
+  assert.ok(markdown.includes("### Ideas developed into subplots\n\n- A smuggling ring\n"));
+  assert.ok(markdown.includes(`### Plot — Used in the plan\n\nPlaced in: ${labelOf("story_identity")}\n\nA lighthouse log\n`));
+  assert.ok(markdown.includes("### Story — Not placed yet\n\nA storm\n"));
+});
+
+test("a consistency judgment goes stale when a decision it compares changes, and a tension blocks readiness", () => {
+  const check = checkById("theme_and_change");
+  assert.deepEqual(check.questions, ["core_theme", "character_change"]);
+  const answers = { core_theme: "Can grief be loyal?", character_change: "Mara lets go." };
+  assert.equal(Logic.checkBasis(check, answers), Logic.stableHash("Can grief be loyal?\u001eMara lets go."));
+
+  const project = { ...Logic.emptyProject(), answers: { ...answers } };
+  assert.deepEqual(Logic.checkReview(check, project), { status: "unchecked", note: "", stale: false, available: true });
+  assert.equal(Logic.checkReview(check, { ...project, answers: { core_theme: "Only one side" } }).available, false);
+
+  project.consistency = { theme_and_change: { status: "consistent", note: " Fits. ", basis: Logic.checkBasis(check, answers) } };
+  assert.deepEqual(Logic.checkReview(check, project), { status: "consistent", note: "Fits.", stale: false, available: true });
+  project.answers.character_change = "Mara lets go.\n";
+  assert.equal(Logic.checkReview(check, project).stale, false, "surrounding whitespace is not a change");
+  project.answers.character_change = "Mara holds on.";
+  assert.equal(Logic.checkReview(check, project).stale, true);
+  const unknown = { ...project, consistency: { theme_and_change: { status: "bogus", basis: "" } } };
+  assert.deepEqual(Logic.checkReview(check, unknown), { status: "unchecked", note: "", stale: false, available: true });
+
+  const ready = settledProject();
+  const available = blueprint.checks.filter((item) => item.questions.every((id) => Logic.answerText(ready.answers, id)));
+  assert.ok(available.includes(check));
+  let report = Logic.assess(ready, questions, stages, blueprint.checks);
+  assert.equal(report.ready, true, "unjudged checks never block drafting");
+  assert.equal(report.to_review, available.length);
+  assert.ok(Logic.readinessMarkdown(report).includes(Logic.toReviewLine(available.length)));
+
+  const basis = Logic.checkBasis(check, ready.answers);
+  const tense = { ...ready, consistency: { theme_and_change: { status: "tension", note: "Letting go contradicts loyalty.", basis } } };
+  report = Logic.assess(tense, questions, stages, blueprint.checks);
+  assert.equal(report.ready, false);
+  assert.deepEqual(report.tensions, [{ check_id: "theme_and_change", title: check.title }]);
+  assert.equal(report.to_review, available.length - 1);
+  assert.equal(
+    Logic.readinessVerdict(report),
+    "Not yet: 1 tension between decisions needs resolving. Resolve it, or mark it as deliberate if the story needs it.",
+  );
+  assert.deepEqual(Logic.addressEntries(report), [`Consistency: ${check.title}`]);
+  assert.equal(Logic.checklistLines(report).at(-1), `- [ ] Consistency: ${check.title}`);
+  const markdown = Logic.buildMarkdown(tense, questions, stages, blueprint);
+  assert.ok(markdown.includes(`### Tensions to resolve\n\n- ${check.title}\n  - Letting go contradicts loyalty.\n`));
+
+  const deliberate = { ...ready, consistency: { theme_and_change: { status: "intentional", note: "", basis } } };
+  report = Logic.assess(deliberate, questions, stages, blueprint.checks);
+  assert.equal(report.ready, true, "a tension marked deliberate no longer blocks drafting");
+  assert.equal(report.to_review, available.length - 1);
+  assert.ok(Logic.buildMarkdown(deliberate, questions, stages, blueprint)
+    .includes(`### Consistency checks\n\n- ${check.title} — Deliberate tension\n`));
+
+  const changed = { ...deliberate, answers: { ...ready.answers, core_theme: "Is memory a debt?" } };
+  report = Logic.assess(changed, questions, stages, blueprint.checks);
+  assert.equal(report.to_review, available.length, "a stale judgment is ready for a new look");
+  assert.ok(Logic.buildMarkdown(changed, questions, stages, blueprint)
+    .includes(`- ${check.title} — Deliberate tension (answers changed since this was judged)\n`));
+});
+
+test("alternatives keep their trade-offs, and open choices are listed until the decision is settled", () => {
+  const project = {
+    ...Logic.emptyProject(),
+    answers: { story_identity: "A keeper hears drowned ships." },
+    comparisons: {
+      story_identity: {
+        gains: " An eerie hook ",
+        costs: "",
+        alternatives: [
+          { id: "a1", text: "The ships are prophecies.", gains: "Suspense", costs: "Loses the grief" },
+          { id: "a2", text: "", gains: "", costs: "" },
+        ],
+      },
+    },
+  };
+  let document = Logic.blueprintDocument(project, questions, stages, blueprint);
+  const statement = document.sections[0].entries.find((entry) => entry.question_id === "story_identity");
+  assert.equal(statement.gains, "An eerie hook");
+  assert.equal(statement.costs, "");
+  assert.deepEqual(statement.alternatives, [
+    { id: "a1", text: "The ships are prophecies.", gains: "Suspense", costs: "Loses the grief" },
+  ], "an alternative left blank is not shown");
+  const openChoices = () => document.sections.find((section) => section.id === "unresolved").open_choices;
+  assert.deepEqual(openChoices(), [{ question_id: "story_identity", label: labelOf("story_identity"), count: 1 }]);
+  const markdown = Logic.buildMarkdown(project, questions, stages, blueprint);
+  assert.ok(markdown.includes(
+    "- What it gives the story: An eerie hook\n\nAlternatives considered:\n\n- The ships are prophecies.\n"
+    + "  - What it gives the story: Suspense\n  - What it costs or risks: Loses the grief\n",
+  ));
+  assert.ok(markdown.includes(`### Choices still open\n\n- ${labelOf("story_identity")}: 1 alternative under consideration\n`));
+
+  project.question_states = { story_identity: { planning_level: "essential", certainty: "settled" } };
+  document = Logic.blueprintDocument(project, questions, stages, blueprint);
+  assert.deepEqual(openChoices(), [], "a settled decision has made its choice");
+  assert.equal(Logic.alternativesCount(1), "1 alternative");
+  assert.equal(Logic.alternativesCount(3), "3 alternatives");
+
+  const alternatives = (count) => Array.from({ length: count }, (_, index) => ({ id: `a${index}`, text: "x", gains: "", costs: "" }));
+  const withComparison = (comparison) => ({ ...Logic.emptyProject(), comparisons: { story_identity: comparison } });
+  assert.equal(Logic.validationError(withComparison({ gains: "", costs: "", alternatives: alternatives(6) })), null);
+  assert.match(Logic.validationError(withComparison({ gains: "", costs: "", alternatives: alternatives(7) })), /at most 6 alternatives/);
+  const long = "x".repeat(Logic.LIMITS.note + 1);
+  assert.match(Logic.validationError(withComparison({ gains: long, costs: "", alternatives: [] })), /notes can be at most 5,000/);
+  assert.match(
+    Logic.validationError(withComparison({ gains: "", costs: "", alternatives: [{ id: "a", text: "x", gains: "", costs: long }] })),
+    /notes can be at most 5,000/,
+  );
+  assert.match(
+    Logic.validationError({ ...Logic.emptyProject(), consistency: { theme_and_change: { status: "tension", note: long, basis: "" } } }),
+    /notes can be at most 5,000/,
+  );
+});
+
+test("signing in keeps both sides' trade-offs and judgments without overwriting the account", () => {
+  const account = {
+    ...Logic.emptyProject(),
+    comparisons: {
+      story_identity: { gains: "Account gains", costs: "", alternatives: [{ id: "a1", text: "Same alternative", gains: "", costs: "" }] },
+    },
+    consistency: { theme_and_change: { status: "consistent", note: "Account note", basis: "x" } },
+  };
+  const guest = {
+    ...Logic.emptyProject(),
+    ideas: [{ id: "i1", text: "A storm", category: "Story", fate: "used", question_id: "story_identity" }],
+    comparisons: {
+      story_identity: {
+        gains: "Browser gains",
+        costs: "Browser costs",
+        alternatives: [
+          { id: "a1", text: "Different alternative", gains: "More dread", costs: "" },
+          { id: "a2", text: "Same alternative", gains: "", costs: "" },
+        ],
+      },
+      genre: { gains: "", costs: "", alternatives: [{ id: "g1", text: "A thriller", gains: "", costs: "" }] },
+      not_a_question: { gains: "Lost?", costs: "", alternatives: [] },
+    },
+    consistency: {
+      theme_and_change: { status: "tension", note: "Browser note", basis: "y" },
+      genre_and_tone: { status: "intentional", note: "", basis: "z" },
+    },
+  };
+  const { project, summary } = Logic.mergeProjects(account, guest, questions);
+  const statement = project.comparisons.story_identity;
+  assert.equal(statement.gains, "Account gains", "the account's note is kept");
+  assert.equal(statement.costs, "Browser costs", "a blank note is filled");
+  assert.deepEqual(statement.alternatives.map((item) => item.text), ["Same alternative", "Different alternative"]);
+  assert.equal(new Set(statement.alternatives.map((item) => item.id)).size, 2, "alternative ids stay unique");
+  assert.equal(statement.alternatives[1].gains, "More dread");
+  assert.deepEqual(project.comparisons.genre.alternatives.map((item) => item.text), ["A thriller"]);
+  assert.ok(!("not_a_question" in project.comparisons));
+  assert.deepEqual(project.consistency.theme_and_change, { status: "consistent", note: "Account note", basis: "x" });
+  assert.deepEqual(project.consistency.genre_and_tone, { status: "intentional", note: "", basis: "z" });
+  const keptAside = project.materials.map((material) => [material.text, material.status, material.source]);
+  assert.deepEqual(keptAside, [
+    ["Browser gains", "tentative", `Trade-off note written before signing in: ${questions.find((q) => q.question_id === "story_identity").prompt}`],
+    ["Browser note", "tentative", "Consistency note written before signing in"],
+  ]);
+  assert.deepEqual(project.ideas, guest.ideas, "an idea keeps its fate and placement");
+  assert.equal(summary.alternativesAdded, 2);
+  assert.equal(Logic.validationError(project), null);
+
+  const again = Logic.mergeProjects(project, guest, questions);
+  assert.deepEqual(again.project, project, "merging the same work twice adds nothing");
+  assert.equal(again.summary.alternativesAdded, 0);
+
+  const full = {
+    ...Logic.emptyProject(),
+    comparisons: {
+      genre: {
+        gains: "", costs: "",
+        alternatives: Array.from({ length: 6 }, (_, index) => ({ id: `f${index}`, text: `Option ${index}`, gains: "", costs: "" })),
+      },
+    },
+  };
+  const overflow = Logic.mergeProjects(full, guest, questions).project;
+  assert.equal(overflow.comparisons.genre.alternatives.length, 6, "the limit holds");
+  assert.ok(overflow.materials.some((material) => material.text === "A thriller" && material.source.startsWith("Alternative written before signing in")));
+});
+
+test("drafts reach trade-off notes, alternatives, and consistency notes", () => {
+  const knownChecks = new Set(blueprint.checks.map((check) => check.id));
+  const known = new Set(questions.map((question) => question.question_id));
+  const project = {
+    ...Logic.emptyProject(),
+    revision: 2,
+    comparisons: { story_identity: { gains: "", costs: "Old cost", alternatives: [{ id: "alt1", text: "Old", gains: "", costs: "" }] } },
+    consistency: { genre_and_tone: { status: "intentional", note: "", basis: "b1" } },
+  };
+  assert.equal(Logic.draftFieldValue(project, "comparison:story_identity:gains"), "");
+  assert.equal(Logic.draftFieldValue(project, "comparison:story_identity:costs"), "Old cost");
+  assert.equal(Logic.draftFieldValue(project, "comparison:story_identity:alt1:text"), "Old");
+  assert.equal(Logic.draftFieldValue(project, "comparison:story_identity:gone:text"), undefined);
+  assert.equal(Logic.draftFieldValue(project, "comparison:genre:gains"), "");
+  assert.equal(Logic.draftFieldValue(project, "check:theme_and_change"), "");
+
+  const draft = (field, value, baseRevision = 2) => ({ field, value, baseRevision });
+  const records = [
+    draft("comparison:story_identity:gains", "New gains"),
+    draft("comparison:story_identity:alt1:text", "Newer"),
+    draft("comparison:story_identity:costs", "Old cost"),
+    draft("comparison:story_identity:gone:text", "Deleted alternative"),
+    draft("comparison:genre:costs", "Typed before an older save", 1),
+    draft("comparison:not_a_question:gains", "Unknown"),
+    draft("check:theme_and_change", "Noted"),
+    draft("check:genre_and_tone", "Deliberate contrast"),
+    draft("check:no_such_check", "Unknown check"),
+  ];
+  const result = Logic.reconcileDrafts(project, records, known, knownChecks);
+  assert.deepEqual(result.applied.map((record) => record.field), [
+    "comparison:story_identity:gains", "comparison:story_identity:alt1:text", "check:theme_and_change", "check:genre_and_tone",
+  ]);
+  assert.deepEqual(result.discard.map((record) => record.field), ["comparison:story_identity:costs"]);
+  assert.deepEqual(result.review.map((record) => record.field), [
+    "comparison:story_identity:gone:text", "comparison:genre:costs", "comparison:not_a_question:gains", "check:no_such_check",
+  ]);
+  assert.equal(project.comparisons.story_identity.gains, "New gains");
+  assert.equal(project.comparisons.story_identity.alternatives[0].text, "Newer");
+  assert.ok(!("genre" in project.comparisons));
+  assert.deepEqual(project.consistency.theme_and_change, { status: "unchecked", note: "Noted", basis: "" });
+  assert.deepEqual(project.consistency.genre_and_tone, { status: "intentional", note: "Deliberate contrast", basis: "b1" }, "a note keeps its judgment");
+  assert.equal(Logic.validationError(project), null);
+});
+
+test("the snapshot reports answers as written; the blueprint fills blanks in; new notes count as content", () => {
+  const project = { ...Logic.emptyProject(), answers: { story_identity: "  A keeper hears ships.  ", genre: " " } };
+  const snapshot = Logic.blueprintSnapshot(project);
+  assert.equal(snapshot.length, 10);
+  assert.deepEqual(snapshot.slice(0, 2), [["Premise", "A keeper hears ships."], ["Genre", ""]]);
+  const document = Logic.blueprintDocument(project, questions, stages, blueprint);
+  assert.deepEqual(document.snapshot.slice(0, 2), [["Premise", "A keeper hears ships."], ["Genre", "Not yet defined"]]);
+  assert.equal(document.sections.reduce((sum, section) => sum + section.entries.length, 0), questions.length - 1);
+
+  const empty = Logic.emptyProject();
+  assert.equal(Logic.hasContent({ ...empty, comparisons: { genre: { gains: " ", costs: "", alternatives: [{ id: "a", text: "", gains: "", costs: "" }] } } }), false);
+  assert.equal(Logic.hasContent({ ...empty, comparisons: { genre: { gains: "", costs: "", alternatives: [{ id: "a", text: "Thriller", gains: "", costs: "" }] } } }), true);
+  assert.equal(Logic.hasContent({ ...empty, comparisons: { genre: { gains: "Pace", costs: "", alternatives: [] } } }), true);
+  assert.equal(Logic.hasContent({ ...empty, consistency: { genre_and_tone: { status: "unchecked", note: "", basis: "" } } }), false);
+  assert.equal(Logic.hasContent({ ...empty, consistency: { genre_and_tone: { status: "consistent", note: "", basis: "b" } } }), true);
+  assert.equal(Logic.hasContent({ ...empty, consistency: { genre_and_tone: { status: "unchecked", note: "Hmm", basis: "" } } }), true);
 });

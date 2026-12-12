@@ -49,6 +49,18 @@ async function fromMenu(page, selector) {
   await page.waitForSelector("body:not(.drawer-open)");
 }
 
+/*
+ * The same, keeping the page's scroll position exactly: Playwright's click
+ * scrolls the page to "reveal" the menu button in its sticky bar first, which
+ * a finger's tap does not.
+ */
+async function fromMenuInPlace(page, selector) {
+  await page.evaluate(() => document.querySelector("#menu-button").click());
+  await page.waitForSelector("body.drawer-open");
+  await page.click(selector);
+  await page.waitForSelector("body:not(.drawer-open)");
+}
+
 const STAGE_ONE = "#stage-nav .nav-item >> nth=1";
 
 async function nativeCalls(page, name) {
@@ -173,6 +185,34 @@ test("on phones and tablets, every page uses comfortable type and finger-sized c
     assertComfortable(await page.evaluate(measureScreen), `${label} planning stage`);
     await fromMenu(page, "#overview-button");
     assertComfortable(await page.evaluate(measureScreen), `${label} project overview`);
+    assert.deepEqual(page.errors, []);
+    await context.close();
+  }
+});
+
+test("on phones, alternatives, the blueprint, the checks, and one question at a time are comfortable", async () => {
+  for (const [label, device] of [["Pixel 7", PHONE], ["360 × 640", SMALL_PHONE]]) {
+    const { context, page } = await openPhone({ device });
+    await page.fill("#idea-text", "A storm keeps the ferry away.");
+    await page.selectOption("#idea-category", "Story");
+    await page.click("#add-idea");
+    await fromMenu(page, STAGE_ONE);
+    const statement = page.locator('#question-list .question-card[data-question-id="story_identity"]');
+    await statement.locator(".answer-text").fill("A keeper hears drowned ships.");
+    await statement.locator(".alternatives summary").click();
+    await statement.locator(".add-alternative").click();
+    await statement.locator(".alternative-text").fill("A keeper hears ships that have not sunk yet.");
+    await page.click("#stage-notes summary");
+    assertComfortable(await page.evaluate(measureScreen), `${label} alternatives and stage notes`);
+    await fromMenu(page, "#blueprint-button");
+    await page.locator(".blueprint-alternatives summary").first().click();
+    assertComfortable(await page.evaluate(measureScreen), `${label} master blueprint`);
+    await fromMenu(page, "#checks-button");
+    assertComfortable(await page.evaluate(measureScreen), `${label} consistency checks`);
+    await fromMenu(page, "#focus-button");
+    assertComfortable(await page.evaluate(measureScreen), `${label} one question at a time`);
+    await fromMenu(page, "#overview-button");
+    assertComfortable(await page.evaluate(measureScreen), `${label} readiness with its new actions`);
     assert.deepEqual(page.errors, []);
     await context.close();
   }
@@ -488,6 +528,33 @@ test("Android Back closes what is open, steps back through pages, then leaves th
   await page.waitForFunction(() => window.__native.calls.some((call) => call.name === "minimizeApp"));
   const [leave] = await nativeCalls(page, "minimizeApp");
   assert.equal(leave.options.status, "Saved on this device", "the work was saved before the app left");
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});
+
+test("Android Back returns through the blueprint, the checks, and a question in progress", async () => {
+  const { context, page } = await openPhone({ native: true });
+  const back = () => page.evaluate(() => window.__native.fire("backButton", { canGoBack: false }));
+  await fromMenu(page, "#blueprint-button");
+  await page.locator("#blueprint-contents button", { hasText: "Writing and consistency rules" }).click();
+  const blueprintScroll = await page.evaluate(() => window.scrollY);
+  assert.ok(blueprintScroll > 0, "the contents lead down the page");
+  await fromMenuInPlace(page, "#checks-button");
+  await fromMenu(page, "#focus-button");
+  await page.click("#focus-next");
+  const progress = await page.textContent("#focus-progress");
+  await fromMenu(page, "#overview-button");
+
+  await back();
+  assert.equal(await page.textContent("#current-breadcrumb"), "ONE QUESTION AT A TIME");
+  assert.equal(await page.textContent("#focus-progress"), progress, "the round resumes at the same question");
+  await back();
+  assert.equal(await page.textContent("#current-breadcrumb"), "CONSISTENCY CHECKS");
+  await back();
+  assert.equal(await page.textContent("#current-breadcrumb"), "MASTER BLUEPRINT");
+  assert.equal(await page.evaluate(() => window.scrollY), blueprintScroll, "the blueprint opens where it was being read");
+  await back();
+  assert.equal(await page.textContent("#current-breadcrumb"), "IDEA INBOX");
   assert.deepEqual(page.errors, []);
   await context.close();
 });

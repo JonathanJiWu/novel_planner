@@ -424,6 +424,154 @@ _STAGE_DIMENSIONS = {
     "Stage J — Continuity & Readiness": "World & continuity",
 }
 
+# Short names for each decision, used as headings in the master blueprint and
+# wherever a full question would be too long to repeat.
+_QUESTION_LABELS = {
+    "story_seed": "Story seed",
+    "story_identity": "Story statement",
+    "dramatic_interest": "Dramatic interest and distinctiveness",
+    "creative_intent": "Creative intent and reader effect",
+    "target_audience": "Audience and scope",
+    "genre": "Genre and conventions",
+    "reading_experience": "Narrative promise",
+    "promise_tradeoffs": "Promise trade-offs",
+    "tone_atmosphere": "Tone and tonal arc",
+    "atmosphere": "Atmosphere",
+    "narrative_voice": "Narrative voice",
+    "point_of_view": "Point of view",
+    "style_charter": "Style charter",
+    "style_samples": "Style sample",
+    "style_guardrails": "Style guardrails",
+    "core_theme": "Central thematic question",
+    "thematic_positions": "Thematic positions",
+    "theme_in_action": "Theme in action",
+    "protagonist": "Protagonist dossier",
+    "character_change": "Character arc",
+    "antagonist": "Opposition",
+    "cast_relationships": "Supporting cast and relationship map",
+    "character_tests": "Character tests",
+    "world_system": "Setting",
+    "social_systems": "Social systems and power",
+    "speculative_rules": "World rules",
+    "reader_world_knowledge": "Author and reader knowledge",
+    "central_conflict": "Central conflict and dramatic question",
+    "inciting_pressure": "Inciting pressure",
+    "plot_architecture": "Plot architecture",
+    "causal_chain": "Causal chain",
+    "climax_resolution": "Climax and resolution",
+    "plot_diagnostics": "Plot weak points",
+    "subplots": "Subplots",
+    "thread_intersections": "Thread intersections",
+    "novel_fit": "What belongs in this novel",
+    "sequence_map": "Sequence map",
+    "scene_architecture": "Key scenes",
+    "chapter_pacing": "Chapters and pacing",
+    "opening_chapter": "Opening chapter requirements",
+    "continuity_ledger": "Continuity ledger",
+    "consistency_rules": "Setups, payoffs, and secrets",
+    "quality_standards": "Quality standards",
+    "deferred_decisions": "Deferred and unknown by design",
+    "readiness_assessment": "Readiness assessment",
+}
+
+# The master blueprint (readme §7): fourteen parts, each gathering the decisions
+# that belong to it. The readiness assessment question closes the document as
+# the author's own answer to “Ready to Write Chapter One?”.
+_BLUEPRINT_SECTIONS = (
+    ("identity", "Novel identity and premise",
+     "What the novel is, where it came from, and what makes it worth writing.",
+     ("story_seed", "story_identity", "dramatic_interest", "creative_intent")),
+    ("promise", "Genre, audience, and narrative promise",
+     "Who it is for, what experience it offers, and which expectations it keeps or bends.",
+     ("target_audience", "genre", "reading_experience", "promise_tradeoffs")),
+    ("voice", "Tone, atmosphere, voice, viewpoint, and style charter",
+     "How the book should feel and sound, and through whose eyes it is told.",
+     ("tone_atmosphere", "atmosphere", "narrative_voice", "point_of_view", "style_charter", "style_samples")),
+    ("theme", "Thematic framework",
+     "The question the story puts under pressure and the positions that test it.",
+     ("core_theme", "thematic_positions", "theme_in_action")),
+    ("characters", "Principal character dossiers and relationship map",
+     "Who carries the story, who resists, how they change, and how the cast connects.",
+     ("protagonist", "character_change", "antagonist", "cast_relationships")),
+    ("world", "World and setting reference",
+     "Where and when it happens, the systems that matter, and what readers learn when.",
+     ("world_system", "social_systems", "speculative_rules", "reader_world_knowledge")),
+    ("plot", "Central conflict and plot architecture",
+     "The conflict engine, the shape of the plot, and how each event forces the next.",
+     ("central_conflict", "inciting_pressure", "plot_architecture", "causal_chain", "climax_resolution", "plot_diagnostics")),
+    ("integration", "Subplot and narrative integration map",
+     "Secondary threads, where they cross the main plot, and what belongs in this novel.",
+     ("subplots", "thread_intersections", "novel_fit")),
+    ("scenes", "Preliminary scene and chapter blueprint",
+     "The major sequences, the key scenes, and the rhythm of chapters.",
+     ("sequence_map", "scene_architecture", "chapter_pacing")),
+    ("opening", "Opening chapter requirements",
+     "What Chapter One has to accomplish.",
+     ("opening_chapter",)),
+    ("continuity", "Timeline and continuity reference",
+     "The facts to keep straight while drafting.",
+     ("continuity_ledger",)),
+    ("unresolved", "Unresolved questions and intentionally deferred decisions",
+     "What stays open, by choice or for now, and the tensions still to resolve.",
+     ("deferred_decisions",)),
+    ("rules", "Writing and consistency rules",
+     "The guardrails, standards, setups, and payoffs the draft should honor.",
+     ("style_guardrails", "character_tests", "consistency_rules", "quality_standards")),
+    ("checklist", "Checklist of requirements before drafting",
+     "The essential decisions to settle, and the tensions to resolve, before Chapter One.",
+     ()),
+)
+
+# Decisions that depend on each other (readme §6 and §8): each check puts two or
+# three answers side by side and asks the author to judge whether they fit. The
+# planner never judges for them; a deliberate tension is a valid outcome.
+_CONSISTENCY_CHECKS = (
+    ("promise_and_ending", "Does the ending keep the promise?",
+     "Read your narrative promise beside your climax and resolution. Does the ending give readers the experience the genre and the promise prepared them for? If it deliberately subverts that promise, what do readers receive instead?",
+     ("reading_experience", "genre", "climax_resolution")),
+    ("opening_and_promise", "Does the opening start that promise?",
+     "Does Chapter One make the promise legible—the tone, the central question, the reason to keep reading—or does it promise a different book from the one you plan?",
+     ("opening_chapter", "reading_experience", "dramatic_interest")),
+    ("genre_and_tone", "Do genre, tone, and style describe the same book?",
+     "Would a reader drawn by your genre recognize the book your tone and style charter describe? Name any mismatch and decide whether it is a contrast you want.",
+     ("genre", "tone_atmosphere", "style_charter")),
+    ("theme_and_change", "Does the protagonist’s change test the theme?",
+     "Does the pressure that changes your protagonist, or fails to, strain the central thematic question? If you could replace the arc without touching the theme, the two may not be connected yet.",
+     ("core_theme", "character_change")),
+    ("want_and_opposition", "Does the opposition press on what the protagonist wants?",
+     "Does the opposing force block the protagonist’s goal directly and threaten what they believe, or is it dangerous in general but not to this person’s particular want and need?",
+     ("protagonist", "antagonist", "central_conflict")),
+    ("pressure_and_conflict", "Does the inciting pressure launch the central conflict?",
+     "Does the opening disruption push this protagonist into the conflict you described, with a reason they cannot walk away, or does the real story begin somewhere later?",
+     ("inciting_pressure", "central_conflict")),
+    ("change_and_climax", "Does the climax depend on the change?",
+     "At the climax, does the protagonist’s decisive choice depend on what they have learned, or refused to learn? Check that luck, rescue, or a late discovery is not doing the work the arc should do.",
+     ("character_change", "climax_resolution")),
+    ("rules_and_plot", "Do the world’s rules hold the plot to account?",
+     "Could any ability, technology, institution, or law in your world solve the central problem too easily? Does the plot rely on a rule you have not established?",
+     ("speculative_rules", "social_systems", "causal_chain")),
+    ("viewpoint_and_knowledge", "Can the viewpoint reveal and withhold what it must?",
+     "Given whose eyes readers share and how close the narration sits, can readers learn what they need when they need it, and can you keep the secrets you plan to withhold without cheating?",
+     ("point_of_view", "reader_world_knowledge", "consistency_rules")),
+    ("subplots_and_core", "Does every subplot serve the core?",
+     "Does each subplot complicate the central conflict or test the theme from another angle? A thread that does neither may belong in another work.",
+     ("subplots", "core_theme", "central_conflict")),
+)
+
+
+def build_blueprint_sections() -> list[dict[str, Any]]:
+    return [
+        {"id": section_id, "number": number, "title": title, "summary": summary, "questions": list(question_ids)}
+        for number, (section_id, title, summary, question_ids) in enumerate(_BLUEPRINT_SECTIONS, start=1)
+    ]
+
+
+def build_consistency_checks() -> list[dict[str, Any]]:
+    return [
+        {"id": check_id, "title": title, "prompt": prompt, "questions": list(question_ids)}
+        for check_id, title, prompt, question_ids in _CONSISTENCY_CHECKS
+    ]
+
 
 def build_questions(question_type: Callable[..., Any]) -> list[Any]:
     questions = []
@@ -433,6 +581,7 @@ def build_questions(question_type: Callable[..., Any]) -> list[Any]:
                 question_id=question_id,
                 section=section,
                 prompt=prompt,
+                label=_QUESTION_LABELS[question_id],
                 definition=definition,
                 purpose=purpose,
                 guidance=guidance,

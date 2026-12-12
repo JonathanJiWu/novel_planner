@@ -88,11 +88,18 @@ const AUTO_SIZING = Boolean(window.CSS && typeof window.CSS.supports === "functi
 const state = Logic.emptyProject();
 let questionBank = [];
 let stages = [];
+// The fourteen parts of the master blueprint and the consistency checks (web/blueprint.json).
+let blueprint = { sections: [], checks: [] };
 let activeStage = -1;
 let appLoaded = false;
 let toastTimer;
 const pageHistory = []; // pages to return to with Back: { page, scrollTop }
 let returningToPage = false;
+// Questions whose "Compare alternatives" panel is open, kept open when a card is redrawn.
+const openComparisons = new Set();
+// One question at a time: the round of open decisions being worked through, in planner order.
+const focusRound = { scope: "essential", queue: [], prerequisites: new Set(), index: 0, finished: false };
+const CERTAINTY_LABELS = Object.freeze({ needs_work: "Needs development", provisional: "Provisional", settled: "Settled for now" });
 
 const session = {
   mode: "local",
@@ -219,6 +226,10 @@ function apiFetch(url, options = {}) {
 // Project state
 // ---------------------------------------------------------------------------
 
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function replaceProject(project) {
   const fresh = Logic.emptyProject();
   Object.keys(state).forEach((key) => delete state[key]);
@@ -227,6 +238,8 @@ function replaceProject(project) {
   state.question_states = state.question_states || {};
   state.ideas = state.ideas || [];
   state.materials = state.materials || [];
+  state.comparisons = isRecord(state.comparisons) ? state.comparisons : {};
+  state.consistency = isRecord(state.consistency) ? state.consistency : {};
   state.revision = Number.isInteger(state.revision) ? state.revision : 0;
   if (!Logic.THEMES.includes(state.theme)) state.theme = "dark";
 }
@@ -238,6 +251,8 @@ function projectPayload() {
     question_states: state.question_states,
     ideas: state.ideas,
     materials: state.materials,
+    comparisons: state.comparisons,
+    consistency: state.consistency,
     theme: state.theme,
     revision: state.revision,
   };
@@ -687,7 +702,7 @@ async function readDrafts(owner) {
   });
 }
 
-/* Store what was just typed in `field` ("title", "answer:<id>", or "idea:<id>"). */
+/* Store what was just typed in `field` (see Logic.draftFieldValue for the field names). */
 function journal(field, value) {
   const owner = draftOwner();
   if (!owner) return;
@@ -756,6 +771,14 @@ function draftLabel(field) {
     const question = questionById(field.slice("answer:".length));
     return question ? excerpt(question.prompt, 120) : "planning answer";
   }
+  if (field.startsWith("comparison:")) {
+    const question = questionById(field.split(":")[1]);
+    return question ? `alternative or trade-off note for ${question.label}` : "alternative";
+  }
+  if (field.startsWith("check:")) {
+    const check = blueprint.checks.find((item) => item.id === field.slice("check:".length));
+    return check ? `consistency note: ${check.title}` : "consistency note";
+  }
   return "idea";
 }
 
@@ -790,7 +813,12 @@ async function recoverDrafts() {
     box.value = box.value ? `${box.value}\n\n${capture.value}` : String(capture.value);
     fitTextarea(box);
   }
-  const outcome = Logic.reconcileDrafts(state, records, questionBank.map((question) => question.question_id));
+  const outcome = Logic.reconcileDrafts(
+    state,
+    records,
+    questionBank.map((question) => question.question_id),
+    blueprint.checks.map((check) => check.id),
+  );
   outcome.discard.forEach((record) => queueDraftWrite(record.key, null));
   outcome.applied.forEach((record) => drafts.pending.set(record.key, { ...record, value: String(record.value) }));
   let kept = 0;
@@ -888,6 +916,9 @@ function renderNavigation() {
   });
   $("#overview-button").classList.toggle("active", activeStage === -2);
   $("#admin-button").classList.toggle("active", activeStage === -3);
+  $("#blueprint-button").classList.toggle("active", activeStage === -4);
+  $("#checks-button").classList.toggle("active", activeStage === -5);
+  $("#focus-button").classList.toggle("active", activeStage === -6);
 }
 
 function renderProgress() {
@@ -897,16 +928,45 @@ function renderProgress() {
   $("#progress-detail").textContent = `${settled} of ${total} essential decisions settled`;
   renderContinueCard();
   renderNavigation();
+  updateFocusControls();
 }
+
+// Idea shelf filters: every idea, ideas still to place, ideas placed in the plan, and ideas set aside.
+const IDEA_FILTERS = Object.freeze({
+  all: () => true,
+  open: (fate) => fate === "open",
+  placed: (fate) => Logic.PLACED_FATES.includes(fate),
+  aside: (fate) => Logic.SET_ASIDE_FATES.includes(fate),
+});
 
 function renderIdeas() {
   const list = $("#idea-list");
   list.replaceChildren();
-  $("#idea-count").textContent = String(state.ideas.length);
-  $("#empty-ideas").hidden = state.ideas.length > 0;
+  const filterSelect = $("#idea-filter");
+  const filter = IDEA_FILTERS[filterSelect.value] ? filterSelect.value : "all";
+  const counts = { all: state.ideas.length, open: 0, placed: 0, aside: 0 };
   state.ideas.forEach((idea) => {
+    const fate = Logic.ideaFate(idea);
+    if (fate === "open") counts.open += 1;
+    else if (Logic.PLACED_FATES.includes(fate)) counts.placed += 1;
+    else counts.aside += 1;
+  });
+  $("#idea-count").textContent = String(state.ideas.length);
+  filterSelect.querySelectorAll("option").forEach((choice) => {
+    choice.textContent = `${choice.dataset.label} (${counts[choice.value]})`;
+  });
+  $("#idea-filter-wrap").hidden = state.ideas.length === 0;
+  $("#idea-fate-summary").textContent = counts.open
+    ? `${plural(counts.open, "idea")} not placed yet. Decide where each belongs as the plan takes shape.`
+    : "Nothing needs to be polished yet.";
+  const visible = state.ideas.filter((idea) => IDEA_FILTERS[filter](Logic.ideaFate(idea)));
+  $("#empty-ideas").hidden = state.ideas.length > 0;
+  $("#no-matching-ideas").hidden = !state.ideas.length || visible.length > 0;
+  visible.forEach((idea) => {
+    const fate = Logic.ideaFate(idea);
     const card = document.createElement("article");
-    card.className = "idea-card";
+    card.className = `idea-card${Logic.SET_ASIDE_FATES.includes(fate) ? " set-aside" : ""}`;
+    card.dataset.ideaId = idea.id;
     const content = document.createElement("div");
     const text = document.createElement("div");
     text.className = "idea-text";
@@ -922,14 +982,37 @@ function renderIdeas() {
       idea.category = category.value;
       markDirty();
     });
+    // Where the idea ended up (readme §6): placed in the plan, saved for another work, or removed.
+    const placement = document.createElement("select");
+    placement.className = "idea-fate-select";
+    placement.setAttribute("aria-label", "Where this idea belongs");
+    Logic.IDEA_FATES.forEach((value) => placement.append(option(value, Logic.IDEA_FATE_LABELS[value])));
+    placement.value = fate;
+    placement.addEventListener("change", () => {
+      idea.fate = placement.value;
+      if (!Logic.PLACED_FATES.includes(idea.fate)) idea.question_id = "";
+      markDirty();
+      renderIdeas();
+    });
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "idea-edit";
     edit.textContent = "Edit";
     edit.setAttribute("aria-label", "Edit idea");
     edit.addEventListener("click", () => openIdeaEditor(idea));
-    meta.append(category, edit);
+    meta.append(category, placement, edit);
     content.append(text, meta);
+    const placedIn = Logic.PLACED_FATES.includes(fate) && idea.question_id ? questionById(idea.question_id) : null;
+    if (placedIn) {
+      const where = element("div", "idea-placement");
+      where.append(element("span", "", `In ${placedIn.label}`));
+      const open = element("button", "idea-edit", "Open");
+      open.type = "button";
+      open.setAttribute("aria-label", `Open ${placedIn.label}`);
+      open.addEventListener("click", () => openQuestion(placedIn.question_id));
+      where.append(open);
+      content.append(where);
+    }
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "delete-idea";
@@ -963,7 +1046,11 @@ function overviewEntries(filter) {
     });
   });
   state.ideas.forEach((idea) => entries.push({
-    type: "ideas", open: false, title: idea.category, text: idea.text, meta: "Idea inbox · author note",
+    type: "ideas",
+    open: Logic.ideaFate(idea) === "open",
+    title: idea.category,
+    text: idea.text,
+    meta: `Idea inbox · ${Logic.IDEA_FATE_LABELS[Logic.ideaFate(idea)]}`,
   }));
   state.materials.forEach((material) => entries.push({
     type: "materials",
@@ -1063,15 +1150,16 @@ function materialControls(material, title) {
 }
 
 function setActiveSection(id) {
-  ["idea-inbox", "question-page", "overview-page", "admin-page"].forEach((sectionId) => {
+  ["idea-inbox", "question-page", "overview-page", "admin-page", "blueprint-page", "checks-page", "focus-page"].forEach((sectionId) => {
     $(`#${sectionId}`).classList.toggle("active", sectionId === id);
   });
 }
 
 /*
  * Pages are numbered like activeStage: stages 0 and up, -1 the idea inbox,
- * -2 the project overview, -3 database administration. Leaving a page saves
- * right away and remembers it, so Android's Back button can return to it.
+ * -2 the project overview, -3 database administration, -4 the master
+ * blueprint, -5 consistency checks, -6 one question at a time. Leaving a page
+ * saves right away and remembers it, so Android's Back button can return to it.
  */
 function leavePage(next) {
   if (!appLoaded || next === activeStage) return;
@@ -1094,6 +1182,12 @@ function showInbox(options = {}) {
   setActiveSection("idea-inbox");
   $("#current-breadcrumb").textContent = "IDEA INBOX";
   renderNavigation();
+  if (options.ideaFilter) {
+    $("#idea-filter").value = options.ideaFilter;
+    renderIdeas();
+    $("#idea-shelf-heading").scrollIntoView({ block: "start" });
+    return;
+  }
   settleScroll(changed, options);
 }
 
@@ -1121,26 +1215,84 @@ function element(tag, className, text) {
   return node;
 }
 
+function ideaNoteSource(idea) {
+  const fate = Logic.ideaFate(idea);
+  if (fate === "open") return "Idea · not placed yet";
+  const question = idea.question_id ? questionById(idea.question_id) : null;
+  return question ? `Idea · ${Logic.IDEA_FATE_LABELS[fate]} → ${question.label}` : `Idea · ${Logic.IDEA_FATE_LABELS[fate]}`;
+}
+
 /* Notes from the idea inbox and imported material filed under this stage's categories. */
 function renderStageNotes(stage) {
   const block = $("#stage-notes");
   const categories = Logic.categoriesForStage(stage.title);
   const notes = [
-    ...state.ideas.filter((idea) => categories.includes(idea.category)).map((idea) => ({ text: idea.text, source: "Idea" })),
+    ...state.ideas
+      .filter((idea) => categories.includes(idea.category) && !Logic.SET_ASIDE_FATES.includes(Logic.ideaFate(idea)))
+      .map((idea) => ({ kind: "idea", item: idea, text: idea.text, source: ideaNoteSource(idea) })),
     ...state.materials
       .filter((material) => categories.includes(material.category) && material.status !== "archived")
-      .map((material) => ({ text: material.text, source: `${Logic.planningLabel(material.status)} material · ${material.source}` })),
+      .map((material) => ({
+        kind: "material",
+        item: material,
+        text: material.text,
+        source: `${Logic.planningLabel(material.status)} material · ${material.source}`,
+      })),
   ];
   block.hidden = notes.length === 0;
   if (!notes.length) return;
   $("#stage-notes-summary").textContent = `Your notes for this stage (${notes.length}) — ${categories.join(" and ")}`;
   const list = $("#stage-notes-list");
   list.replaceChildren();
+  const stageQuestions = questionsForStage(stage.title);
   notes.forEach((note) => {
     const item = element("li");
     item.append(element("span", "note-source", note.source), element("span", "note-text", excerpt(note.text, 400)));
+    const use = document.createElement("select");
+    use.className = "note-use";
+    use.setAttribute("aria-label", `Add this ${note.kind === "idea" ? "idea" : "material"} to an answer`);
+    use.append(option("", "Add to an answer…"));
+    stageQuestions.forEach((question) => {
+      const choice = option(question.question_id, question.label);
+      choice.disabled = Logic.blockedDependencies(question, state.answers).length > 0;
+      use.append(choice);
+    });
+    use.addEventListener("change", () => {
+      const question = questionById(use.value);
+      use.value = "";
+      if (question) addNoteToAnswer(note, question);
+    });
+    item.append(use);
     list.append(item);
   });
+}
+
+/* "Add to an answer": the note joins the end of the chosen answer, and an idea is marked as placed there. */
+function addNoteToAnswer(note, question) {
+  const text = String(note.text).trim();
+  const current = state.answers[question.question_id] || "";
+  if (!current.includes(text)) {
+    const combined = current.trim() ? `${current.replace(/\s+$/, "")}\n\n${text}` : text;
+    if (combined.length > LIMITS.answer) {
+      toast(`That would make “${question.label}” longer than ${LIMITS.answer.toLocaleString("en-US")} characters.`);
+      return;
+    }
+    updateAnswer(question, combined);
+  }
+  if (note.kind === "idea") {
+    if (Logic.ideaFate(note.item) === "open") note.item.fate = "used";
+    note.item.question_id = question.question_id;
+  } else if (note.item.status === "imported") {
+    note.item.status = "approved";
+  }
+  markDirty();
+  renderIdeas();
+  showStage(activeStage);
+  const card = document.querySelector(`#question-list .question-card[data-question-id="${question.question_id}"]`);
+  if (card) card.scrollIntoView({ block: "center" });
+  toast(note.kind === "idea"
+    ? `Added to “${question.label}”. The idea is marked as ${Logic.IDEA_FATE_LABELS[Logic.ideaFate(note.item)].toLowerCase()}.`
+    : `Added to “${question.label}”.`);
 }
 
 function questionContext(question, promptsById) {
@@ -1172,6 +1324,343 @@ function answerHelp(question) {
     details.append(paragraph);
   });
   return details;
+}
+
+/* One decision: its planning status, answer, alternatives, and guidance (stage pages and One question at a time). */
+function buildQuestionCard(question, promptsById) {
+  const blocked = Logic.blockedDependencies(question, state.answers).length > 0;
+  const card = element("article", `question-card ${blocked ? "question-locked" : ""}`);
+  card.dataset.questionId = question.question_id;
+  const heading = element("h3", "", question.prompt);
+  const description = element("p", "question-meta", [question.definition, question.purpose].filter(Boolean).join(" "));
+
+  const controls = element("div", "answer-controls");
+  const importance = document.createElement("select");
+  importance.setAttribute("aria-label", `Planning status for ${question.prompt}`);
+  [
+    ["essential", "Essential"],
+    ["important", "Important"],
+    ["optional", "Optional"],
+    ["deferred", "Deferred"],
+    ["intentionally_unknown", "Intentionally unknown"],
+  ].forEach(([value, label]) => {
+    const choice = option(value, label);
+    choice.title = Logic.PLANNING_LEVEL_HELP[value];
+    importance.append(choice);
+  });
+  const decision = document.createElement("select");
+  decision.setAttribute("aria-label", `Decision state for ${question.prompt}`);
+  [
+    ["needs_work", "Needs development"],
+    ["provisional", "Provisional"],
+    ["settled", "Settled for now"],
+  ].forEach(([value, label]) => {
+    const choice = option(value, label);
+    choice.title = Logic.CERTAINTY_HELP[value];
+    decision.append(choice);
+  });
+  const current = Logic.effectiveState(question, state.question_states);
+  importance.value = current.planning_level;
+  decision.value = current.certainty;
+  importance.disabled = blocked;
+  decision.disabled = blocked;
+  const statusHelp = element("p", "status-help");
+  const describeStatus = () => {
+    statusHelp.textContent = `${Logic.planningLabel(importance.value)}: ${Logic.PLANNING_LEVEL_HELP[importance.value]}`;
+  };
+  describeStatus();
+  const updateQuestionState = () => {
+    state.question_states[question.question_id] = {
+      planning_level: importance.value,
+      certainty: decision.value,
+    };
+    describeStatus();
+    markDirty();
+    renderProgress();
+  };
+  importance.addEventListener("change", updateQuestionState);
+  decision.addEventListener("change", updateQuestionState);
+  [["PLANNING STATUS", importance], ["DECISION STATE", decision]].forEach(([labelText, select]) => {
+    const wrap = element("div");
+    wrap.append(element("label", "", labelText), select);
+    controls.append(wrap);
+  });
+
+  const textarea = element("textarea", "answer-text");
+  textarea.value = state.answers[question.question_id] || "";
+  textarea.disabled = blocked;
+  textarea.maxLength = LIMITS.answer;
+  textarea.placeholder = "Capture your thoughts…";
+  textarea.setAttribute("aria-label", question.prompt);
+  textarea.addEventListener("input", () => {
+    updateAnswer(question, textarea.value);
+    decision.value = Logic.effectiveState(question, state.question_states).certainty;
+    fitTextarea(textarea);
+  });
+
+  const context = questionContext(question, promptsById);
+  card.append(heading, description);
+  if (context) card.append(context);
+  card.append(controls, statusHelp, textarea);
+  const tools = element("div", "answer-tools");
+  const expand = element("button", "text-button expand-answer", "⤢ Write in full screen");
+  expand.type = "button";
+  expand.disabled = blocked;
+  expand.addEventListener("click", () => openAnswerEditor(question, { textarea, decision }));
+  tools.append(expand);
+  if (question.template) {
+    const worksheet = element("button", "text-button worksheet-button", "Insert worksheet");
+    worksheet.type = "button";
+    worksheet.disabled = blocked;
+    worksheet.addEventListener("click", () => {
+      const existing = textarea.value.replace(/\s+$/, "");
+      textarea.value = existing ? `${existing}\n\n${question.template}` : question.template;
+      textarea.dispatchEvent(new Event("input"));
+      textarea.focus();
+    });
+    tools.append(worksheet);
+  }
+  card.append(tools);
+  card.append(comparisonPanel(question, blocked, card));
+  if (blocked) {
+    card.append(element("p", "question-dependencies", "Answer the prerequisite questions before developing this decision."));
+  }
+  if (question.guidance) card.append(element("p", "question-hint", question.guidance));
+  card.append(answerHelp(question));
+  if (question.affects) card.append(element("p", "question-affects", `This connects to: ${question.affects}`));
+  return { card, textarea };
+}
+
+/* Redraw one question card in place (after alternatives are added, swapped, or removed). */
+function refreshQuestionCard(question, card) {
+  const promptsById = new Map(questionBank.map((item) => [item.question_id, item.prompt]));
+  const fresh = buildQuestionCard(question, promptsById).card;
+  card.replaceWith(fresh);
+  if (!AUTO_SIZING) fresh.querySelectorAll("textarea").forEach(fitTextarea);
+  return fresh;
+}
+
+// ---------------------------------------------------------------------------
+// Alternatives: other versions of a decision, with what each gives and costs
+// ---------------------------------------------------------------------------
+
+function comparisonOf(questionId) {
+  const comparison = state.comparisons[questionId];
+  if (!comparison) return null;
+  comparison.alternatives = comparison.alternatives || [];
+  return comparison;
+}
+
+function ensureComparison(questionId) {
+  if (!state.comparisons[questionId]) state.comparisons[questionId] = { gains: "", costs: "", alternatives: [] };
+  return comparisonOf(questionId);
+}
+
+/* A comparison holding nothing is removed, so the project stays tidy. */
+function tidyComparison(questionId) {
+  const comparison = comparisonOf(questionId);
+  if (comparison && !comparison.alternatives.length && !String(comparison.gains || "").trim() && !String(comparison.costs || "").trim()) {
+    delete state.comparisons[questionId];
+  }
+}
+
+function noteArea({ value, maxLength, placeholder, label, disabled, className, onInput }) {
+  const textarea = document.createElement("textarea");
+  textarea.className = className || "";
+  textarea.rows = 2;
+  textarea.value = value || "";
+  textarea.maxLength = maxLength;
+  textarea.placeholder = placeholder;
+  textarea.disabled = disabled;
+  textarea.setAttribute("aria-label", label);
+  textarea.addEventListener("input", () => {
+    onInput(textarea.value);
+    fitTextarea(textarea);
+  });
+  return textarea;
+}
+
+/* "What it gives the story" and "What it costs or risks", for the current answer (no alternative) or an alternative. */
+function tradeoffFields(question, alternative, blocked) {
+  const questionId = question.question_id;
+  const owner = alternative ? `alternative ${alternative.number}` : "your current answer";
+  const source = alternative ? alternative.item : comparisonOf(questionId) || {};
+  const wrap = element("div", "tradeoffs");
+  [
+    ["gains", Logic.GAINS_LABEL, "What this choice makes possible…"],
+    ["costs", Logic.COSTS_LABEL, "What it rules out, strains, or risks…"],
+  ].forEach(([part, label, placeholder]) => {
+    const field = element("div", "tradeoff");
+    field.append(element("span", "tradeoff-label", label.toUpperCase()));
+    field.append(noteArea({
+      value: source[part],
+      maxLength: LIMITS.note,
+      placeholder,
+      label: `${label}: ${owner}`,
+      disabled: blocked,
+      onInput: (value) => {
+        if (alternative) {
+          alternative.item[part] = value;
+          journal(`comparison:${questionId}:${alternative.item.id}:${part}`, value);
+        } else {
+          ensureComparison(questionId)[part] = value;
+          journal(`comparison:${questionId}:${part}`, value);
+          tidyComparison(questionId);
+        }
+        markDirty();
+      },
+    }));
+    wrap.append(field);
+  });
+  return wrap;
+}
+
+/* "Compare alternatives": its fields are built when it is first opened, so closed panels cost nothing. */
+function comparisonPanel(question, blocked, card) {
+  const questionId = question.question_id;
+  const comparison = comparisonOf(questionId);
+  const count = comparison ? comparison.alternatives.length : 0;
+  const details = element("details", "alternatives");
+  details.open = openComparisons.has(questionId);
+  details.append(element("summary", "", count ? `⇄ Alternatives (${count})` : "⇄ Compare alternatives"));
+  let built = false;
+  const build = () => {
+    if (built) return;
+    built = true;
+    fillComparisonPanel(details, question, blocked, card);
+    if (!AUTO_SIZING) details.querySelectorAll("textarea").forEach(fitTextarea);
+  };
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      openComparisons.add(questionId);
+      build();
+    } else {
+      openComparisons.delete(questionId);
+    }
+  });
+  if (details.open) build();
+  return details;
+}
+
+function fillComparisonPanel(details, question, blocked, card) {
+  const questionId = question.question_id;
+  const comparison = comparisonOf(questionId);
+  const alternatives = comparison ? comparison.alternatives : [];
+  details.append(element(
+    "p",
+    "alternatives-intro",
+    "Keep other versions of this decision side by side, with what each gives the story and what it costs. "
+      + "Choosing one swaps it with your current answer, so nothing is lost.",
+  ));
+  const current = element("div", "alternative current-choice");
+  current.append(element("span", "guide-label", "YOUR CURRENT ANSWER"), tradeoffFields(question, null, blocked));
+  details.append(current);
+
+  alternatives.forEach((item, index) => {
+    const box = element("div", "alternative");
+    box.dataset.alternativeId = item.id;
+    box.append(element("span", "guide-label", `ALTERNATIVE ${index + 1}`));
+    box.append(noteArea({
+      value: item.text,
+      maxLength: LIMITS.answer,
+      placeholder: "Another way this decision could go…",
+      label: `Alternative ${index + 1}: ${question.prompt}`,
+      disabled: blocked,
+      className: "alternative-text",
+      onInput: (value) => {
+        item.text = value;
+        journal(`comparison:${questionId}:${item.id}:text`, value);
+        markDirty();
+      },
+    }));
+    box.append(tradeoffFields(question, { item, number: index + 1 }, blocked));
+    const actions = element("div", "alternative-actions");
+    const use = element("button", "secondary-button", "Use this instead");
+    use.type = "button";
+    use.disabled = blocked;
+    use.addEventListener("click", () => useAlternative(question, item.id, card));
+    const remove = element("button", "text-button remove-alternative", "Remove");
+    remove.type = "button";
+    remove.disabled = blocked;
+    remove.addEventListener("click", () => removeAlternative(question, item, remove, card));
+    actions.append(use, remove);
+    box.append(actions);
+    details.append(box);
+  });
+
+  const add = element("button", "secondary-button add-alternative", "+ Add an alternative");
+  add.type = "button";
+  add.disabled = blocked || alternatives.length >= LIMITS.alternatives;
+  if (alternatives.length >= LIMITS.alternatives) {
+    details.append(element("p", "alternatives-intro", `A decision can keep ${LIMITS.alternatives} alternatives. Remove one to add another.`));
+  }
+  add.addEventListener("click", () => addAlternative(question, card));
+  details.append(add);
+}
+
+function addAlternative(question, card) {
+  const comparison = ensureComparison(question.question_id);
+  if (comparison.alternatives.length >= LIMITS.alternatives) return;
+  const item = { id: newId(), text: "", gains: "", costs: "" };
+  comparison.alternatives.push(item);
+  openComparisons.add(question.question_id);
+  markDirty();
+  const fresh = refreshQuestionCard(question, card);
+  const field = fresh.querySelector(`[data-alternative-id="${item.id}"] .alternative-text`);
+  if (field) field.focus();
+}
+
+/* Swap an alternative with the current answer: the answer it replaces becomes an alternative, so nothing is lost. */
+function useAlternative(question, alternativeId, card) {
+  const questionId = question.question_id;
+  const comparison = comparisonOf(questionId);
+  const item = comparison && comparison.alternatives.find((alternative) => alternative.id === alternativeId);
+  if (!item) return;
+  if (!String(item.text || "").trim()) {
+    toast("Describe this alternative before using it.");
+    return;
+  }
+  const previous = { text: state.answers[questionId] || "", gains: comparison.gains || "", costs: comparison.costs || "" };
+  updateAnswer(question, item.text);
+  comparison.gains = item.gains || "";
+  comparison.costs = item.costs || "";
+  const keepPrevious = Boolean(previous.text.trim() || previous.gains.trim() || previous.costs.trim());
+  if (keepPrevious) Object.assign(item, previous);
+  else comparison.alternatives = comparison.alternatives.filter((alternative) => alternative.id !== alternativeId);
+  // Record what every field now holds, so a swap not yet saved survives the app closing.
+  journal(`comparison:${questionId}:gains`, comparison.gains);
+  journal(`comparison:${questionId}:costs`, comparison.costs);
+  ["text", "gains", "costs"].forEach((part) => {
+    const field = `comparison:${questionId}:${alternativeId}:${part}`;
+    if (keepPrevious) journal(field, item[part]);
+    else dropDraft(field);
+  });
+  tidyComparison(questionId);
+  markDirty();
+  refreshQuestionCard(question, card);
+  toast(keepPrevious ? "Swapped. Your previous answer is kept as an alternative." : "This alternative is now your answer.");
+}
+
+/* An alternative with text asks for a second tap before it is removed. */
+function removeAlternative(question, item, button, card) {
+  const written = [item.text, item.gains, item.costs].some((value) => String(value || "").trim());
+  if (written && button.dataset.confirm !== "yes") {
+    button.dataset.confirm = "yes";
+    button.textContent = "Tap again to remove";
+    setTimeout(() => {
+      if (!button.isConnected) return;
+      delete button.dataset.confirm;
+      button.textContent = "Remove";
+    }, 4000);
+    return;
+  }
+  const comparison = comparisonOf(question.question_id);
+  if (!comparison) return;
+  comparison.alternatives = comparison.alternatives.filter((alternative) => alternative.id !== item.id);
+  ["text", "gains", "costs"].forEach((part) => dropDraft(`comparison:${question.question_id}:${item.id}:${part}`));
+  tidyComparison(question.question_id);
+  markDirty();
+  refreshQuestionCard(question, card);
 }
 
 function showStage(index, focusQuestionId, options = {}) {
@@ -1208,105 +1697,7 @@ function showStage(index, focusQuestionId, options = {}) {
   let focusTarget = null;
 
   questionsForStage(stage.title).forEach((question) => {
-    const blocked = Logic.blockedDependencies(question, state.answers).length > 0;
-    const card = element("article", `question-card ${blocked ? "question-locked" : ""}`);
-    card.dataset.questionId = question.question_id;
-    const heading = element("h3", "", question.prompt);
-    const description = element("p", "question-meta", [question.definition, question.purpose].filter(Boolean).join(" "));
-
-    const controls = element("div", "answer-controls");
-    const importance = document.createElement("select");
-    importance.setAttribute("aria-label", `Planning status for ${question.prompt}`);
-    [
-      ["essential", "Essential"],
-      ["important", "Important"],
-      ["optional", "Optional"],
-      ["deferred", "Deferred"],
-      ["intentionally_unknown", "Intentionally unknown"],
-    ].forEach(([value, label]) => {
-      const choice = option(value, label);
-      choice.title = Logic.PLANNING_LEVEL_HELP[value];
-      importance.append(choice);
-    });
-    const decision = document.createElement("select");
-    decision.setAttribute("aria-label", `Decision state for ${question.prompt}`);
-    [
-      ["needs_work", "Needs development"],
-      ["provisional", "Provisional"],
-      ["settled", "Settled for now"],
-    ].forEach(([value, label]) => {
-      const choice = option(value, label);
-      choice.title = Logic.CERTAINTY_HELP[value];
-      decision.append(choice);
-    });
-    const current = Logic.effectiveState(question, state.question_states);
-    importance.value = current.planning_level;
-    decision.value = current.certainty;
-    importance.disabled = blocked;
-    decision.disabled = blocked;
-    const statusHelp = element("p", "status-help");
-    const describeStatus = () => {
-      statusHelp.textContent = `${Logic.planningLabel(importance.value)}: ${Logic.PLANNING_LEVEL_HELP[importance.value]}`;
-    };
-    describeStatus();
-    const updateQuestionState = () => {
-      state.question_states[question.question_id] = {
-        planning_level: importance.value,
-        certainty: decision.value,
-      };
-      describeStatus();
-      markDirty();
-      renderProgress();
-    };
-    importance.addEventListener("change", updateQuestionState);
-    decision.addEventListener("change", updateQuestionState);
-    [["PLANNING STATUS", importance], ["DECISION STATE", decision]].forEach(([labelText, select]) => {
-      const wrap = element("div");
-      wrap.append(element("label", "", labelText), select);
-      controls.append(wrap);
-    });
-
-    const textarea = document.createElement("textarea");
-    textarea.value = state.answers[question.question_id] || "";
-    textarea.disabled = blocked;
-    textarea.maxLength = LIMITS.answer;
-    textarea.placeholder = "Capture your thoughts…";
-    textarea.setAttribute("aria-label", question.prompt);
-    textarea.addEventListener("input", () => {
-      updateAnswer(question, textarea.value);
-      decision.value = Logic.effectiveState(question, state.question_states).certainty;
-      fitTextarea(textarea);
-    });
-
-    const context = questionContext(question, promptsById);
-    card.append(heading, description);
-    if (context) card.append(context);
-    card.append(controls, statusHelp, textarea);
-    const tools = element("div", "answer-tools");
-    const expand = element("button", "text-button expand-answer", "⤢ Write in full screen");
-    expand.type = "button";
-    expand.disabled = blocked;
-    expand.addEventListener("click", () => openAnswerEditor(question, { textarea, decision }));
-    tools.append(expand);
-    if (question.template) {
-      const worksheet = element("button", "text-button worksheet-button", "Insert worksheet");
-      worksheet.type = "button";
-      worksheet.disabled = blocked;
-      worksheet.addEventListener("click", () => {
-        const existing = textarea.value.replace(/\s+$/, "");
-        textarea.value = existing ? `${existing}\n\n${question.template}` : question.template;
-        textarea.dispatchEvent(new Event("input"));
-        textarea.focus();
-      });
-      tools.append(worksheet);
-    }
-    card.append(tools);
-    if (blocked) {
-      card.append(element("p", "question-dependencies", "Answer the prerequisite questions before developing this decision."));
-    }
-    if (question.guidance) card.append(element("p", "question-hint", question.guidance));
-    card.append(answerHelp(question));
-    if (question.affects) card.append(element("p", "question-affects", `This connects to: ${question.affects}`));
+    const { card, textarea } = buildQuestionCard(question, promptsById);
     container.append(card);
     if (question.question_id === focusQuestionId) focusTarget = { card, textarea };
   });
@@ -1344,9 +1735,8 @@ function renderStatusLegend() {
   Object.entries(Logic.PLANNING_LEVEL_HELP).forEach(([value, help]) => {
     legend.append(element("dt", "", Logic.planningLabel(value)), element("dd", "", help));
   });
-  const certainties = { needs_work: "Needs development", provisional: "Provisional", settled: "Settled for now" };
   Object.entries(Logic.CERTAINTY_HELP).forEach(([value, help]) => {
-    legend.append(element("dt", "", certainties[value]), element("dd", "", help));
+    legend.append(element("dt", "", CERTAINTY_LABELS[value]), element("dd", "", help));
   });
 }
 
@@ -1376,8 +1766,26 @@ function openQuestion(questionId) {
   if (question) showStage(stages.findIndex((stage) => stage.title === question.section), questionId);
 }
 
+function readinessItem(text, action, onClick) {
+  const item = element("li");
+  const button = element("button", "text-button", action);
+  button.type = "button";
+  button.addEventListener("click", onClick);
+  item.append(element("span", "", text), button);
+  return item;
+}
+
+function readinessNote(text, action, onClick) {
+  const note = element("p", "readiness-note readiness-action");
+  const button = element("button", "text-button", action);
+  button.type = "button";
+  button.addEventListener("click", onClick);
+  note.append(element("span", "", text), button);
+  return note;
+}
+
 function renderReadiness() {
-  const report = Logic.assess(state, questionBank, stages);
+  const report = Logic.assess(state, questionBank, stages, blueprint.checks);
   $("#readiness-verdict").textContent = Logic.readinessVerdict(report);
   $("#readiness").classList.toggle("is-ready", report.ready);
   const dimensions = $("#readiness-dimensions");
@@ -1390,25 +1798,540 @@ function renderReadiness() {
   const lists = $("#readiness-lists");
   lists.replaceChildren();
   Logic.READINESS_SECTIONS.forEach(([key, heading]) => {
-    if (!report[key].length) return;
+    const tensions = key === "address" ? report.tensions : [];
+    if (!report[key].length && !tensions.length) return;
     const group = element("div", "readiness-group");
     group.append(element("h3", "", heading));
     const list = element("ul");
-    report[key].forEach((entry) => {
-      const item = element("li");
-      const open = element("button", "text-button", "Open");
-      open.type = "button";
-      open.addEventListener("click", () => openQuestion(entry.question_id));
-      item.append(element("span", "", `${entry.stage}: ${entry.prompt}`), open);
-      list.append(item);
-    });
+    report[key].forEach((entry) => list.append(readinessItem(`${entry.stage}: ${entry.prompt}`, "Open", () => openQuestion(entry.question_id))));
+    tensions.forEach((tension) => list.append(
+      readinessItem(`Consistency: ${tension.title}`, "Review", () => showChecks({ checkId: tension.check_id })),
+    ));
     group.append(list);
+    if (key === "address" && report.address.length > 1) {
+      const step = element("button", "secondary-button readiness-focus", "Work through these one at a time");
+      step.type = "button";
+      step.addEventListener("click", () => showFocus({ scope: "essential" }));
+      group.append(step);
+    }
     lists.append(group);
   });
   if (report.other_open) lists.append(element("p", "readiness-note", Logic.otherOpenLine(report.other_open)));
+  if (report.to_review) lists.append(readinessNote(Logic.toReviewLine(report.to_review), "Review checks", () => showChecks()));
+  if (report.unplaced_ideas) {
+    lists.append(readinessNote(Logic.unplacedIdeasLine(report.unplaced_ideas), "Sort ideas", () => showInbox({ ideaFilter: "open" })));
+  }
   const assessment = element("p", "readiness-note");
   assessment.append(element("strong", "", "Your assessment: "), document.createTextNode(report.assessment || "Not yet written — answer the last question in Stage J."));
   lists.append(assessment);
+}
+
+// ---------------------------------------------------------------------------
+// The master blueprint (readme §7): the whole plan in fourteen parts
+// ---------------------------------------------------------------------------
+
+/* The chip beside a decision: deferred, unknown by design, unanswered, or how settled it is. */
+function entryStatus(entry) {
+  if (entry.planning_level === "deferred") return { tone: "deferred", text: "Deferred" };
+  if (entry.planning_level === "intentionally_unknown") return { tone: "unknown", text: "Unknown by design" };
+  if (!entry.answer) return { tone: "empty", text: "Not answered" };
+  if (entry.settled) return { tone: "settled", text: "Settled for now" };
+  return { tone: entry.certainty, text: CERTAINTY_LABELS[entry.certainty] };
+}
+
+function blueprintEntry(entry) {
+  const card = element("article", "blueprint-entry");
+  card.dataset.questionId = entry.question_id;
+  const head = element("div", "blueprint-entry-head");
+  const status = entryStatus(entry);
+  head.append(element("h3", "", entry.label), element("span", `status-chip status-${status.tone}`, status.text));
+  card.append(head, element("p", "blueprint-prompt", entry.prompt));
+  card.append(element("p", entry.answer ? "blueprint-answer" : "blueprint-answer is-empty", entry.answer || "Not yet answered."));
+  if (entry.gains || entry.costs) {
+    const tradeoffs = element("dl", "blueprint-tradeoffs");
+    if (entry.gains) tradeoffs.append(element("dt", "", "Gives"), element("dd", "", entry.gains));
+    if (entry.costs) tradeoffs.append(element("dt", "", "Costs"), element("dd", "", entry.costs));
+    card.append(tradeoffs);
+  }
+  if (entry.alternatives.length) {
+    const alternatives = element("details", "blueprint-alternatives");
+    alternatives.append(element("summary", "", `${Logic.alternativesCount(entry.alternatives.length)} considered`));
+    const list = element("ol");
+    entry.alternatives.forEach((alternative) => {
+      const item = element("li");
+      item.append(element("p", "blueprint-alternative-text", alternative.text || "Not yet described."));
+      const notes = element("dl", "blueprint-tradeoffs");
+      if (alternative.gains) notes.append(element("dt", "", "Gives"), element("dd", "", alternative.gains));
+      if (alternative.costs) notes.append(element("dt", "", "Costs"), element("dd", "", alternative.costs));
+      if (notes.childElementCount) item.append(notes);
+      list.append(item);
+    });
+    alternatives.append(list);
+    card.append(alternatives);
+  }
+  const question = questionById(entry.question_id);
+  const blocked = Logic.blockedDependencies(question, state.answers).length > 0;
+  const actions = element("div", "blueprint-entry-actions");
+  const edit = element("button", "secondary-button", entry.answer ? "Edit" : "Answer");
+  edit.type = "button";
+  edit.disabled = blocked;
+  edit.setAttribute("aria-label", `${entry.answer ? "Edit" : "Answer"}: ${entry.label}`);
+  edit.addEventListener("click", () => openAnswerEditor(question));
+  const open = element("button", "text-button", "Open in planner →");
+  open.type = "button";
+  open.setAttribute("aria-label", `Open ${entry.label} in the planner`);
+  open.addEventListener("click", () => openQuestion(entry.question_id));
+  actions.append(edit, open);
+  if (blocked) actions.append(element("span", "blueprint-blocked", "Answer its prerequisites first."));
+  card.append(actions);
+  return card;
+}
+
+function blueprintBlock(title, className) {
+  const block = element("div", `blueprint-extra ${className || ""}`.trim());
+  block.append(element("h3", "", title));
+  return block;
+}
+
+function judgedItem(title, note, stale) {
+  const item = element("li");
+  item.append(element("span", "", title));
+  if (stale) item.append(element("span", "blueprint-stale", " · answers changed since this was judged"));
+  if (note) item.append(element("p", "blueprint-note", note));
+  return item;
+}
+
+/* The parts of a section that are not single decisions (subplot ideas, tensions, checks, the checklist). */
+function blueprintExtras(section, report) {
+  const extras = [];
+  if (section.subplot_ideas && section.subplot_ideas.length) {
+    const block = blueprintBlock("Ideas developed into subplots");
+    const list = element("ul");
+    section.subplot_ideas.forEach((text) => list.append(element("li", "", text)));
+    block.append(list);
+    extras.push(block);
+  }
+  if (section.tensions && section.tensions.length) {
+    const block = blueprintBlock("Tensions to resolve", "is-warning");
+    const list = element("ul");
+    section.tensions.forEach((tension) => {
+      const item = judgedItem(tension.title, tension.note, tension.stale);
+      const review = element("button", "text-button", "Review");
+      review.type = "button";
+      review.addEventListener("click", () => showChecks({ checkId: tension.check_id }));
+      item.append(review);
+      list.append(item);
+    });
+    block.append(list);
+    extras.push(block);
+  }
+  if (section.open_choices && section.open_choices.length) {
+    const block = blueprintBlock("Choices still open");
+    const list = element("ul");
+    section.open_choices.forEach((choice) => {
+      const item = element("li");
+      item.append(element("span", "", `${choice.label}: ${Logic.alternativesCount(choice.count)} under consideration`));
+      const open = element("button", "text-button", "Compare");
+      open.type = "button";
+      open.addEventListener("click", () => {
+        openComparisons.add(choice.question_id);
+        openQuestion(choice.question_id);
+      });
+      item.append(open);
+      list.append(item);
+    });
+    block.append(list);
+    extras.push(block);
+  }
+  if (section.id === "rules") {
+    const block = blueprintBlock("Consistency checks");
+    if (section.checks.length) {
+      const list = element("ul");
+      section.checks.forEach((check) => list.append(judgedItem(`${check.title} — ${check.status_label}`, check.note, check.stale)));
+      block.append(list);
+    } else {
+      block.append(element("p", "blueprint-note", "No check has been judged yet. Compare decisions that depend on each other to record how they fit."));
+    }
+    const open = element("button", "secondary-button", "Open the consistency checks");
+    open.type = "button";
+    open.addEventListener("click", () => showChecks());
+    block.append(open);
+    extras.push(block);
+  }
+  if (section.id === "checklist") {
+    const block = blueprintBlock("Before drafting");
+    const list = element("ul", "blueprint-checklist");
+    report.checklist.forEach((item) => {
+      const row = element("li", item.done ? "done" : "");
+      row.append(element("span", "check-mark", item.done ? "✓" : ""), element("span", "", `${item.stage}: ${item.prompt}`));
+      if (!item.done) {
+        const open = element("button", "text-button", "Open");
+        open.type = "button";
+        open.addEventListener("click", () => openQuestion(item.question_id));
+        row.append(open);
+      }
+      list.append(row);
+    });
+    (report.tensions || []).forEach((tension) => {
+      const row = element("li");
+      row.append(element("span", "check-mark", ""), element("span", "", `Consistency: ${tension.title}`));
+      const review = element("button", "text-button", "Review");
+      review.type = "button";
+      review.addEventListener("click", () => showChecks({ checkId: tension.check_id }));
+      row.append(review);
+      list.append(row);
+    });
+    if (!list.childElementCount) list.append(element("li", "", "No decisions are currently marked essential."));
+    block.append(list);
+    extras.push(block);
+  }
+  return extras;
+}
+
+function showBlueprint({ scrollTop, sectionId } = {}) {
+  const changed = activeStage !== -4;
+  leavePage(-4);
+  activeStage = -4;
+  setActiveSection("blueprint-page");
+  $("#current-breadcrumb").textContent = "MASTER BLUEPRINT";
+  renderBlueprint();
+  renderNavigation();
+  const target = sectionId && document.getElementById(`blueprint-${sectionId}`);
+  if (target) target.scrollIntoView({ block: "start" });
+  else settleScroll(changed, { scrollTop });
+}
+
+function renderBlueprint() {
+  const plan = Logic.blueprintDocument(state, questionBank, stages, blueprint);
+  const hideEmpty = $("#blueprint-show").value === "written";
+  $("#blueprint-title").textContent = plan.title;
+  $("#blueprint-verdict-text").textContent = Logic.readinessVerdict(plan.report);
+  $("#blueprint-verdict").classList.toggle("is-ready", plan.report.ready);
+
+  const snapshot = $("#blueprint-snapshot");
+  snapshot.replaceChildren();
+  Logic.blueprintSnapshot(state).forEach(([label, value]) => {
+    const row = element("div", value ? "snapshot-row" : "snapshot-row is-empty");
+    row.append(element("dt", "", label), element("dd", "", value ? excerpt(value, 320) : "Not yet defined"));
+    snapshot.append(row);
+  });
+
+  const contents = $("#blueprint-contents");
+  contents.replaceChildren();
+  const host = $("#blueprint-sections");
+  host.replaceChildren();
+  plan.sections.forEach((section) => {
+    const answered = section.entries.filter((entry) => entry.answer).length;
+    const settled = section.entries.filter((entry) => entry.settled).length;
+    const total = section.entries.length;
+
+    const link = element("button", "blueprint-contents-link");
+    link.type = "button";
+    link.append(element("span", "blueprint-contents-number", String(section.number).padStart(2, "0")), element("span", "blueprint-contents-title", section.title));
+    if (total) link.append(element("span", answered === total ? "blueprint-contents-count complete" : "blueprint-contents-count", `${answered}/${total}`));
+    link.addEventListener("click", () => {
+      const target = document.getElementById(`blueprint-${section.id}`);
+      if (target) target.scrollIntoView({ block: "start" });
+    });
+    const item = element("li");
+    item.append(link);
+    contents.append(item);
+
+    const part = element("section", "blueprint-section");
+    part.id = `blueprint-${section.id}`;
+    part.setAttribute("aria-labelledby", `blueprint-${section.id}-title`);
+    const header = element("header", "blueprint-section-header");
+    header.append(element("span", "blueprint-number", String(section.number).padStart(2, "0")));
+    const titles = element("div");
+    const heading = element("h2", "", section.title);
+    heading.id = `blueprint-${section.id}-title`;
+    titles.append(heading, element("p", "blueprint-summary", section.summary));
+    if (total) titles.append(element("p", "blueprint-progress", `${answered} of ${total} answered · ${settled} settled`));
+    header.append(titles);
+    part.append(header);
+    const shown = section.entries.filter((entry) => !hideEmpty || entry.answer || entry.alternatives.length || entry.gains || entry.costs);
+    shown.forEach((entry) => part.append(blueprintEntry(entry)));
+    if (total && !shown.length) part.append(element("p", "blueprint-note", "Nothing written here yet."));
+    blueprintExtras(section, plan.report).forEach((extra) => part.append(extra));
+    host.append(part);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Consistency checks: decisions that depend on each other, side by side
+// ---------------------------------------------------------------------------
+
+const CHECK_STATUS_HELP = Object.freeze({
+  unchecked: "Read the linked decisions side by side, then record what you find.",
+  consistent: "These decisions support each other.",
+  tension: "Something here pulls against the rest. It stays on the list to address before drafting until you resolve it.",
+  intentional: "The friction is deliberate: the story needs it. It is recorded, not flagged.",
+  not_applicable: "This comparison does not fit this novel.",
+});
+
+function ensureCheck(checkId) {
+  if (!isRecord(state.consistency[checkId])) state.consistency[checkId] = { status: "unchecked", note: "", basis: "" };
+  return state.consistency[checkId];
+}
+
+/* A check nobody has judged or written about is removed, so the project stays tidy. */
+function tidyCheck(checkId) {
+  const entry = state.consistency[checkId];
+  if (entry && (entry.status || "unchecked") === "unchecked" && !String(entry.note || "").trim()) delete state.consistency[checkId];
+}
+
+function showChecks({ scrollTop, checkId } = {}) {
+  const changed = activeStage !== -5;
+  leavePage(-5);
+  activeStage = -5;
+  setActiveSection("checks-page");
+  $("#current-breadcrumb").textContent = "CONSISTENCY CHECKS";
+  renderChecks();
+  renderNavigation();
+  const card = checkId && document.querySelector(`#check-list [data-check-id="${checkId}"]`);
+  if (card) card.scrollIntoView({ block: "start" });
+  else settleScroll(changed, { scrollTop });
+}
+
+function renderChecksSummary() {
+  const reviews = blueprint.checks.map((check) => Logic.checkReview(check, state));
+  const judged = reviews.filter((review) => review.status !== "unchecked").length;
+  const tensions = reviews.filter((review) => review.status === "tension").length;
+  const ready = reviews.filter((review) => review.available && review.status !== "tension" && (review.status === "unchecked" || review.stale)).length;
+  const parts = [`${judged} of ${blueprint.checks.length} judged`];
+  if (tensions) parts.push(tensions === 1 ? "1 tension to resolve" : `${tensions} tensions to resolve`);
+  if (ready) parts.push(`${ready} ready for a look`);
+  $("#checks-summary").textContent = parts.join(" · ");
+}
+
+function renderChecks() {
+  renderChecksSummary();
+  const list = $("#check-list");
+  list.replaceChildren();
+  blueprint.checks.forEach((check) => list.append(buildCheckCard(check)));
+  if (!AUTO_SIZING) list.querySelectorAll("textarea").forEach(fitTextarea);
+}
+
+/* Record a judgment and the answers it was made on; changing those answers later asks for a new look. */
+function judgeCheck(check, status, card) {
+  const entry = ensureCheck(check.id);
+  entry.status = status;
+  entry.basis = status === "unchecked" ? "" : Logic.checkBasis(check, state.answers);
+  tidyCheck(check.id);
+  markDirty();
+  renderChecksSummary();
+  const fresh = buildCheckCard(check);
+  card.replaceWith(fresh);
+  if (!AUTO_SIZING) fresh.querySelectorAll("textarea").forEach(fitTextarea);
+  return fresh;
+}
+
+function buildCheckCard(check) {
+  const review = Logic.checkReview(check, state);
+  const card = element("article", `check-card status-${review.status}${review.stale ? " is-stale" : ""}`);
+  card.dataset.checkId = check.id;
+  const head = element("div", "check-head");
+  head.append(element("h2", "", check.title), element("span", `status-chip status-${review.status}`, Logic.CHECK_STATUS_LABELS[review.status]));
+  card.append(head, element("p", "check-prompt", check.prompt));
+
+  const decisions = element("div", "check-decisions");
+  check.questions.forEach((questionId) => {
+    const question = questionById(questionId);
+    if (!question) return;
+    const answer = Logic.answerText(state.answers, questionId);
+    const box = element("div", answer ? "check-decision" : "check-decision is-empty");
+    box.append(element("span", "guide-label", question.label.toUpperCase()));
+    box.append(element("p", "check-answer", answer || "Not answered yet."));
+    const edit = element("button", "text-button", answer ? "Edit" : "Answer");
+    edit.type = "button";
+    edit.disabled = Logic.blockedDependencies(question, state.answers).length > 0;
+    edit.setAttribute("aria-label", `${answer ? "Edit" : "Answer"}: ${question.label}`);
+    edit.addEventListener("click", () => openAnswerEditor(question));
+    box.append(edit);
+    decisions.append(box);
+  });
+  card.append(decisions);
+
+  if (!review.available) {
+    card.append(element("p", "check-waiting", "Answer every linked decision to judge how they fit. You can mark the check as not applying, or write a note, at any time."));
+  }
+  if (review.stale) {
+    const stale = element("div", "check-stale");
+    stale.append(element("p", "", "These answers have changed since you judged them. Read them again: does your judgment still hold?"));
+    const confirm = element("button", "secondary-button", "It still holds");
+    confirm.type = "button";
+    confirm.addEventListener("click", () => {
+      const fresh = judgeCheck(check, review.status, card);
+      fresh.querySelector("select").focus();
+      toast("Judgment confirmed for the current answers.");
+    });
+    stale.append(confirm);
+    card.append(stale);
+  }
+
+  const controls = element("div", "check-controls");
+  const label = element("label", "", "YOUR JUDGMENT");
+  const select = document.createElement("select");
+  select.id = `check-status-${check.id}`;
+  label.htmlFor = select.id;
+  Logic.CHECK_STATUSES.forEach((value) => select.append(option(value, Logic.CHECK_STATUS_LABELS[value])));
+  select.value = review.status;
+  select.addEventListener("change", () => {
+    const fresh = judgeCheck(check, select.value, card);
+    fresh.querySelector("select").focus();
+  });
+  controls.append(label, select);
+  card.append(controls, element("p", "status-help", CHECK_STATUS_HELP[review.status]));
+  const entry = state.consistency[check.id];
+  card.append(noteArea({
+    value: entry ? entry.note : "",
+    maxLength: LIMITS.note,
+    placeholder: review.status === "tension" ? "What pulls against what, and how you might resolve it…" : "What you noticed…",
+    label: `Note: ${check.title}`,
+    disabled: false,
+    className: "check-note",
+    onInput: (value) => {
+      ensureCheck(check.id).note = value;
+      journal(`check:${check.id}`, value);
+      tidyCheck(check.id);
+      markDirty();
+    },
+  }));
+  return card;
+}
+
+// ---------------------------------------------------------------------------
+// One question at a time: a round through the decisions still open
+// ---------------------------------------------------------------------------
+
+function focusWanted(question, scope) {
+  if (Logic.isSettled(question, state.answers, state.question_states)) return false;
+  if (scope === "essential") return Logic.countsTowardProgress(question, state.question_states);
+  const level = Logic.effectiveState(question, state.question_states).planning_level;
+  return level !== "deferred" && level !== "intentionally_unknown";
+}
+
+/*
+ * The round's questions in planning order. Unanswered prerequisites come along
+ * (and are marked as such), so no question in the round is locked when reached.
+ */
+function buildFocusQueue(scope) {
+  const wanted = new Set(questionBank.filter((question) => focusWanted(question, scope)).map((question) => question.question_id));
+  const prerequisites = new Set();
+  const pending = [...wanted];
+  while (pending.length) {
+    const question = questionById(pending.pop());
+    (question.dependencies || []).forEach((id) => {
+      if (!wanted.has(id) && questionById(id) && !Logic.answerText(state.answers, id)) {
+        wanted.add(id);
+        prerequisites.add(id);
+        pending.push(id);
+      }
+    });
+  }
+  const queue = questionBank.filter((question) => wanted.has(question.question_id)).map((question) => question.question_id);
+  return { queue, prerequisites };
+}
+
+function startFocusRound(scope) {
+  focusRound.scope = scope === "open" ? "open" : "essential";
+  const { queue, prerequisites } = buildFocusQueue(focusRound.scope);
+  focusRound.queue = queue;
+  focusRound.prerequisites = prerequisites;
+  focusRound.index = 0;
+  focusRound.finished = false;
+}
+
+function showFocus({ scrollTop, scope, restart } = {}) {
+  const changed = activeStage !== -6;
+  leavePage(-6);
+  activeStage = -6;
+  setActiveSection("focus-page");
+  $("#current-breadcrumb").textContent = "ONE QUESTION AT A TIME";
+  if (scope || restart || !focusRound.queue.length) startFocusRound(scope || focusRound.scope);
+  renderFocus();
+  renderNavigation();
+  settleScroll(changed, { scrollTop });
+}
+
+function focusSettledCount() {
+  return focusRound.queue.filter((questionId) => {
+    const question = questionById(questionId);
+    return question && Logic.isSettled(question, state.answers, state.question_states);
+  }).length;
+}
+
+function renderFocus() {
+  $("#focus-scope").value = focusRound.scope;
+  const host = $("#focus-card");
+  host.replaceChildren();
+  const total = focusRound.queue.length;
+  const empty = total === 0;
+  const done = !empty && focusRound.finished;
+  $("#focus-empty").hidden = !empty;
+  $("#focus-done").hidden = !done;
+  $("#focus-session").hidden = empty || done;
+  if (empty) {
+    $("#focus-empty-text").textContent = focusRound.scope === "essential"
+      ? "Every essential decision is settled for now. Choose “Every open decision” to keep refining the rest, or review your readiness."
+      : "Every decision you have not deferred is settled for now. Review your readiness, or revisit any stage to refine it.";
+    $("#focus-include-all").hidden = focusRound.scope !== "essential";
+    return;
+  }
+  if (done) {
+    const settled = focusSettledCount();
+    let summary = `You went through ${total} questions: ${settled} ${settled === 1 ? "is" : "are"} settled for now.`;
+    if (total === 1) summary = settled ? "You went through 1 question, and it is settled for now." : "You went through 1 question; it is still open.";
+    $("#focus-done-text").textContent = `${summary} A new round picks up whatever is still open.`;
+    return;
+  }
+  focusRound.index = Math.min(Math.max(focusRound.index, 0), total - 1);
+  const question = questionById(focusRound.queue[focusRound.index]);
+  const stage = stages.find((item) => item.title === question.section);
+  const kicker = element("p", "focus-kicker", stage ? stage.label : question.section);
+  if (focusRound.prerequisites.has(question.question_id)) {
+    kicker.append(element("span", "focus-prerequisite", " · Answer first: a later question builds on this"));
+  }
+  host.append(kicker);
+  const promptsById = new Map(questionBank.map((item) => [item.question_id, item.prompt]));
+  const { card } = buildQuestionCard(question, promptsById);
+  host.append(card);
+  if (!AUTO_SIZING) card.querySelectorAll("textarea").forEach(fitTextarea);
+  updateFocusControls();
+}
+
+/* Progress and the Next button follow what is typed: "Skip for now" until the question has an answer. */
+function updateFocusControls() {
+  if (activeStage !== -6 || !focusRound.queue.length || focusRound.finished) return;
+  const total = focusRound.queue.length;
+  const { index } = focusRound;
+  $("#focus-progress").textContent = `Question ${index + 1} of ${total} · ${focusSettledCount()} settled`;
+  $("#focus-bar").style.width = `${Math.round(((index + 1) / total) * 100)}%`;
+  $("#focus-previous").disabled = index === 0;
+  const answered = Boolean(Logic.answerText(state.answers, focusRound.queue[index]));
+  const next = $("#focus-next");
+  if (index === total - 1) next.textContent = "Finish round";
+  else next.textContent = answered ? "Next question →" : "Skip for now →";
+}
+
+function focusStep(delta) {
+  flushPendingSave();
+  const next = focusRound.index + delta;
+  if (next < 0) return;
+  if (next >= focusRound.queue.length) focusRound.finished = true;
+  else focusRound.index = next;
+  renderFocus();
+  // Bring the next question to the top of the screen (the Next button was below the last one).
+  const target = focusRound.finished ? $("#focus-done") : $("#focus-session");
+  target.scrollIntoView({ block: "start" });
+  const textarea = $("#focus-card .answer-text");
+  // On phones, focusing would raise the keyboard over the question; tapping the field does that.
+  if (textarea && !textarea.disabled && !phoneLayout.matches) textarea.focus({ preventScroll: true });
+}
+
+function continueFocusRound() {
+  closeDrawer();
+  showFocus({ restart: focusRound.finished });
 }
 
 function renderAll() {
@@ -1419,6 +2342,9 @@ function renderAll() {
   if (activeStage >= 0) showStage(activeStage);
   else if (activeStage === -2) showOverview();
   else if (activeStage === -3) showAdmin();
+  else if (activeStage === -4) showBlueprint();
+  else if (activeStage === -5) showChecks();
+  else if (activeStage === -6) showFocus();
   else showInbox();
 }
 
@@ -1460,6 +2386,9 @@ function returnToPage(page, options = {}) {
     if (page >= 0) showStage(page, undefined, options);
     else if (page === -2) showOverview(options);
     else if (page === -3) showAdmin();
+    else if (page === -4) showBlueprint(options);
+    else if (page === -5) showChecks(options);
+    else if (page === -6) showFocus(options);
     else showInbox(options);
   } finally {
     returningToPage = false;
@@ -1588,6 +2517,8 @@ function openAnswerEditor(question, view = {}) {
     onClose: () => {
       if (view.textarea) fitTextarea(view.textarea);
       if (activeStage === -2) renderOverview();
+      if (activeStage === -4) renderBlueprint();
+      if (activeStage === -5) renderChecks();
     },
   });
 }
@@ -1740,7 +2671,7 @@ async function exportPlan(kind) {
       await printPlan();
       return;
     }
-    const markdown = Logic.buildMarkdown(state, questionBank, stages);
+    const markdown = Logic.buildMarkdown(state, questionBank, stages, blueprint);
     if (Native.shell) {
       await saveFileOnDevice("novel-writing-plan.md", "text/markdown", markdown);
       return;
@@ -1792,65 +2723,109 @@ async function saveFileOnDevice(fileName, mimeType, text) {
   }
 }
 
+/* The print view (Print or save as PDF): the master blueprint, laid out like the server's PDF. */
 function renderPrintView() {
+  const plan = Logic.blueprintDocument(state, questionBank, stages, blueprint);
   const view = $("#print-view");
   view.replaceChildren();
   const add = (tag, text, className) => {
-    const element = document.createElement(tag);
-    element.textContent = text;
-    if (className) element.className = className;
-    view.append(element);
-    return element;
+    const node = element(tag, className, text);
+    view.append(node);
+    return node;
   };
-  add("h1", Logic.normalizeTitle(state.title));
+  const bullet = (text, depth = 0) => add("p", `• ${text}`, depth ? "print-guide print-nested" : "print-guide");
+  const judged = (title, note, stale) => {
+    bullet(title + (stale ? " (answers changed since this was judged)" : ""));
+    if (note) bullet(note, 1);
+  };
+  add("h1", plan.title);
   add("p", "Novel Development Blueprint", "print-subtitle");
   add("p", `Exported ${new Date().toLocaleString()}`, "print-meta");
-  const guides = new Map(stages.map((stage) => [stage.title, stage]));
-  stages.forEach((stage) => {
-    add("h2", stage.title);
-    const guide = guides.get(stage.title);
-    if (guide) {
-      add("p", guide.purpose, "print-guide");
-      add("p", `Output: ${guide.output}`, "print-guide");
-      add("p", `Completion: ${guide.completion}`, "print-guide");
-      add("p", `Draws on: ${guide.sources}`, "print-guide");
-    }
-    questionsForStage(stage.title).forEach((question) => {
-      const decision = Logic.effectiveState(question, state.question_states);
-      add("h3", question.prompt);
-      add("p", `${Logic.planningLabel(decision.planning_level)} · ${Logic.planningLabel(decision.certainty)}`, "print-status");
-      add("p", Logic.answerText(state.answers, question.question_id) || "Not yet answered", "print-answer");
-    });
+  add("h2", "Contents");
+  plan.sections.forEach((section) => bullet(`${section.number}. ${section.title}`));
+  bullet("Ready to Write Chapter One?");
+  add("h2", "Project Snapshot", "print-break");
+  plan.snapshot.forEach(([label, value]) => {
+    const row = add("p", "", "print-answer");
+    row.append(element("strong", "", `${label}: `), document.createTextNode(value));
   });
-  const report = Logic.assess(state, questionBank, stages);
-  add("h2", "Ready to Write Chapter One?");
+  plan.sections.forEach((section) => {
+    add("h2", `${section.number}. ${section.title}`);
+    section.entries.forEach((entry) => {
+      add("h3", entry.label);
+      add("p", `${Logic.planningLabel(entry.planning_level)} · ${Logic.planningLabel(entry.certainty)}`, "print-status");
+      add("p", entry.answer || "Not yet answered", "print-answer");
+      [[Logic.GAINS_LABEL, entry.gains], [Logic.COSTS_LABEL, entry.costs]].forEach(([label, text]) => {
+        if (text) add("p", `${label}: ${text}`, "print-guide");
+      });
+      if (entry.alternatives.length) {
+        add("p", "Alternatives considered", "print-guide print-label");
+        entry.alternatives.forEach((alternative) => {
+          bullet(alternative.text || "Not yet described.");
+          [[Logic.GAINS_LABEL, alternative.gains], [Logic.COSTS_LABEL, alternative.costs]].forEach(([label, text]) => {
+            if (text) bullet(`${label}: ${text}`, 1);
+          });
+        });
+      }
+    });
+    if (section.subplot_ideas && section.subplot_ideas.length) {
+      add("h3", "Ideas developed into subplots");
+      section.subplot_ideas.forEach((text) => bullet(text));
+    }
+    if (section.tensions && section.tensions.length) {
+      add("h3", "Tensions to resolve");
+      section.tensions.forEach((tension) => judged(tension.title, tension.note, tension.stale));
+    }
+    if (section.open_choices && section.open_choices.length) {
+      add("h3", "Choices still open");
+      section.open_choices.forEach((choice) => bullet(`${choice.label}: ${Logic.alternativesCount(choice.count)} under consideration`));
+    }
+    if (section.checks && section.checks.length) {
+      add("h3", "Consistency checks");
+      section.checks.forEach((check) => judged(`${check.title} — ${check.status_label}`, check.note, check.stale));
+    }
+    if (section.id === "checklist") {
+      const items = [
+        ...plan.report.checklist.map((item) => [item.done, `${item.stage}: ${item.prompt}`]),
+        ...plan.report.tensions.map((tension) => [false, `Consistency: ${tension.title}`]),
+      ];
+      if (items.length) items.forEach(([done, text]) => add("p", `${done ? "☑" : "☐"} ${text}`, "print-guide"));
+      else add("p", "No decisions are currently marked essential.", "print-guide");
+    }
+  });
+  const { report } = plan;
+  add("h2", "Ready to Write Chapter One?", "print-break");
   add("p", Logic.readinessVerdict(report), "print-answer");
-  report.dimensions.forEach((dimension) => add("p", `• ${Logic.dimensionLine(dimension)}`, "print-guide"));
+  report.dimensions.forEach((dimension) => bullet(Logic.dimensionLine(dimension)));
   Logic.READINESS_SECTIONS.forEach(([key, heading]) => {
-    if (!report[key].length) return;
+    const entries = key === "address" ? Logic.addressEntries(report) : report[key].map((entry) => `${entry.stage}: ${entry.prompt}`);
+    if (!entries.length) return;
     add("h3", heading);
-    report[key].forEach((entry) => add("p", `• ${entry.stage}: ${entry.prompt}`, "print-guide"));
+    entries.forEach((text) => bullet(text));
   });
   if (report.other_open) add("p", Logic.otherOpenLine(report.other_open), "print-guide");
+  if (report.to_review) add("p", Logic.toReviewLine(report.to_review), "print-guide");
+  if (report.unplaced_ideas) add("p", Logic.unplacedIdeasLine(report.unplaced_ideas), "print-guide");
   add("h3", "Your assessment");
   add("p", report.assessment || "Not yet written.", "print-answer");
-  add("h2", "Pre-drafting checklist");
-  if (report.checklist.length) {
-    report.checklist.forEach((item) => add("p", `${item.done ? "☑" : "☐"} ${item.stage}: ${item.prompt}`, "print-guide"));
-  } else {
-    add("p", "No decisions are currently marked essential.", "print-guide");
-  }
-  if (state.ideas.length || state.materials.length) {
-    add("h2", "Collected Material");
-    state.ideas.forEach((idea) => {
-      add("h3", `${idea.category} · Idea (Idea inbox)`);
+  if (plan.ideas.length) {
+    add("h2", "Appendix: Idea inbox", "print-break");
+    plan.ideas.forEach((idea) => {
+      add("h3", `${idea.category} — ${idea.fate_label}`);
+      if (idea.placed_in) add("p", `Placed in: ${idea.placed_in}`, "print-status");
       add("p", idea.text, "print-answer");
     });
-    state.materials.forEach((material) => {
-      add("h3", `${material.category} · ${Logic.planningLabel(material.status)} (${material.source})`);
+  }
+  if (plan.materials.length) {
+    add("h2", "Appendix: Original materials", plan.ideas.length ? "" : "print-break");
+    plan.materials.forEach((material) => {
+      add("h3", `${material.category} — ${material.status_label}`);
+      add("p", `Source: ${material.source}`, "print-status");
       add("p", material.text, "print-answer");
     });
   }
+  add("h2", "Appendix: Planning method and sources");
+  plan.method.forEach(([title, sources]) => add("p", `${title}: ${sources}`, "print-guide"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2002,6 +2977,7 @@ function signInSummary(summary, combined) {
   if (summary.answersAdded) parts.push(`${summary.answersAdded} answer${summary.answersAdded === 1 ? "" : "s"}`);
   if (summary.ideasAdded) parts.push(`${summary.ideasAdded} idea${summary.ideasAdded === 1 ? "" : "s"}`);
   if (summary.materialsAdded) parts.push(`${summary.materialsAdded} material${summary.materialsAdded === 1 ? "" : "s"}`);
+  if (summary.alternativesAdded) parts.push(`${summary.alternativesAdded} alternative${summary.alternativesAdded === 1 ? "" : "s"}`);
   let message = parts.length ? `Added your work from ${HERE} to your ${where}: ${parts.join(", ")}.` : `Your ${where}'s project is open.`;
   if (summary.answersKeptAsMaterial) {
     const count = summary.answersKeptAsMaterial;
@@ -2530,13 +3506,15 @@ async function loadApplicationOnce() {
   if (appLoaded) return;
   const staticFiles = serverless();
   const fromServer = (session.target === "account" && session.mode !== "cloud") || session.target === "local";
-  const [questions, stageList, project] = await Promise.all([
+  const [questions, stageList, blueprintContent, project] = await Promise.all([
     fetchJson(staticFiles ? "./questions.json" : "/api/questions"),
     fetchJson(staticFiles ? "./stages.json" : "/api/stages"),
+    fetchJson("./blueprint.json"),
     fromServer ? fetchJson("/api/project") : Promise.resolve(null),
   ]);
   questionBank = questions;
   stages = stageList;
+  blueprint = blueprintContent;
   if (project) replaceProject(project);
   appLoaded = true;
   sync.dirty = false;
@@ -2685,7 +3663,10 @@ async function initializeBuiltin() {
 
 async function initializeSupabase(config) {
   const cloud = session.mode === "cloud";
-  if (cloud) $("#export-pdf").textContent = "↓  Print or save as PDF";
+  if (cloud) {
+    $("#export-pdf").textContent = "↓  Print or save as PDF";
+    $("#blueprint-print").textContent = "Print or save as PDF";
+  }
   session.authRedirectUrl = Native.isNative
     ? NATIVE_AUTH_CALLBACK
     : config.public_app_url || `${window.location.origin}${window.location.pathname}`;
@@ -2818,6 +3799,7 @@ async function finishNativeSignIn(url) {
 
 async function initializeStatic() {
   $("#export-pdf").textContent = "↓  Print or save as PDF";
+  $("#blueprint-print").textContent = "Print or save as PDF";
   if (Native.isNative) {
     // On-device profiles in the app are called profiles, not accounts.
     $("#login-button").textContent = "Profiles";
@@ -2914,6 +3896,33 @@ function bindUi() {
     closeDrawer();
     showAdmin();
   });
+  $("#blueprint-button").addEventListener("click", () => {
+    closeDrawer();
+    showBlueprint();
+  });
+  $("#checks-button").addEventListener("click", () => {
+    closeDrawer();
+    showChecks();
+  });
+  $("#focus-button").addEventListener("click", continueFocusRound);
+  $("#continue-focus").addEventListener("click", continueFocusRound);
+  $("#focus-scope").addEventListener("change", (event) => showFocus({ scope: event.target.value }));
+  $("#focus-previous").addEventListener("click", () => focusStep(-1));
+  $("#focus-next").addEventListener("click", () => focusStep(1));
+  $("#focus-restart").addEventListener("click", () => showFocus({ restart: true }));
+  $("#focus-resume").addEventListener("click", () => {
+    focusRound.finished = false;
+    renderFocus();
+  });
+  $("#focus-include-all").addEventListener("click", () => showFocus({ scope: "open" }));
+  document.querySelectorAll(".focus-readiness").forEach((button) => {
+    button.addEventListener("click", () => showOverview({ focusReadiness: true }));
+  });
+  $("#blueprint-show").addEventListener("change", renderBlueprint);
+  $("#blueprint-export").addEventListener("click", () => exportPlan("markdown"));
+  $("#blueprint-print").addEventListener("click", () => exportPlan("pdf"));
+  $("#blueprint-readiness").addEventListener("click", () => showOverview({ focusReadiness: true }));
+  $("#idea-filter").addEventListener("change", renderIdeas);
   $("#refresh-admin").addEventListener("click", loadAdminProjects);
   $("#text-size-select").addEventListener("change", (event) => applyTextSize(event.target.value));
   $("#theme-select").addEventListener("change", (event) => {

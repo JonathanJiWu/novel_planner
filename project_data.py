@@ -12,7 +12,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from novel_architect import NovelProject
+from novel_architect import NovelProject, collapse_whitespace, consistency_checks, trim
 
 
 DEFAULT_TITLE = "My Novel"
@@ -25,6 +25,8 @@ MAX_MATERIAL_LENGTH = 100_000
 MAX_SOURCE_LENGTH = 500
 MAX_ITEMS = 500
 MAX_ID_LENGTH = 100
+MAX_ALTERNATIVES = 6
+MAX_NOTE_LENGTH = 5_000
 
 IDEA_CATEGORIES = (
     "Unsorted",
@@ -44,6 +46,27 @@ MATERIAL_STATUSES = (
     "intentionally_unknown",
     "archived",
 )
+# Where an idea ended up (readme §6): an idea that does not fit is adapted,
+# repositioned, developed into a subplot, saved for another work, or removed.
+IDEA_FATES = ("open", "used", "adapted", "repositioned", "subplot", "another_work", "removed")
+IDEA_FATE_LABELS = {
+    "open": "Not placed yet",
+    "used": "Used in the plan",
+    "adapted": "Adapted",
+    "repositioned": "Repositioned",
+    "subplot": "Developed into a subplot",
+    "another_work": "Saved for another work",
+    "removed": "Removed from this novel",
+}
+# The author's judgment of a consistency check between linked decisions.
+CHECK_STATUSES = ("unchecked", "consistent", "tension", "intentional", "not_applicable")
+CHECK_STATUS_LABELS = {
+    "unchecked": "Not checked yet",
+    "consistent": "They fit together",
+    "tension": "Needs resolving",
+    "intentional": "Deliberate tension",
+    "not_applicable": "Doesn’t apply",
+}
 PLANNING_LEVELS = ("essential", "important", "optional", "deferred", "intentionally_unknown")
 CERTAINTIES = ("needs_work", "provisional", "settled")
 THEMES = ("dark", "light", "paper")
@@ -64,6 +87,8 @@ def new_project_data() -> dict[str, Any]:
         "question_states": {},
         "ideas": [],
         "materials": [],
+        "comparisons": {},
+        "consistency": {},
         "theme": "dark",
         "saved_at": None,
         "revision": 0,
@@ -79,6 +104,11 @@ def _question_defaults() -> dict[str, str]:
 
 def known_question_ids() -> frozenset[str]:
     return frozenset(_question_defaults())
+
+
+@lru_cache(maxsize=1)
+def known_check_ids() -> frozenset[str]:
+    return frozenset(check["id"] for check in consistency_checks())
 
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -101,7 +131,7 @@ def parse_revision(value: Any) -> int | None:
 def _normalize_title(title: Any) -> str:
     if not isinstance(title, str):
         raise ValueError("Project title must be text.")
-    collapsed = " ".join(_clean_text(title).split())
+    collapsed = collapse_whitespace(_clean_text(title))
     if not collapsed:
         # An empty title field must never block saving the rest of the project.
         return UNTITLED_TITLE
@@ -119,6 +149,8 @@ def validate_project_data(data: Any) -> dict[str, Any]:
     question_states = data.get("question_states", {})
     ideas = data.get("ideas", [])
     materials = data.get("materials", [])
+    comparisons = data.get("comparisons", {})
+    consistency = data.get("consistency", {})
     theme = data.get("theme", "dark")
     if not isinstance(answers, dict):
         raise ValueError("Answers must be a JSON object.")
@@ -128,6 +160,10 @@ def validate_project_data(data: Any) -> dict[str, Any]:
         raise ValueError(f"Ideas must be a list containing no more than {MAX_ITEMS} items.")
     if not isinstance(materials, list) or len(materials) > MAX_ITEMS:
         raise ValueError(f"Materials must be a list containing no more than {MAX_ITEMS} items.")
+    if not isinstance(comparisons, dict):
+        raise ValueError("Comparisons must be a JSON object.")
+    if not isinstance(consistency, dict):
+        raise ValueError("Consistency checks must be a JSON object.")
     if theme not in THEMES:
         raise ValueError(f"Unknown theme: {theme!r}.")
 
@@ -155,18 +191,39 @@ def validate_project_data(data: Any) -> dict[str, Any]:
             raise ValueError(f"Each {kind} must have a valid id.")
         return item_id
 
+    def _note(value: Any, limit: int, kind: str) -> str:
+        """Free text the author is still typing: kept exactly as typed, within a limit."""
+        if not isinstance(value, str):
+            raise ValueError(f"{kind} must be text.")
+        if len(value) > limit:
+            raise ValueError(f"{kind} must be at most {limit:,} characters.")
+        return _clean_text(value)
+
     clean_ideas: list[dict[str, str]] = []
     for idea in ideas:
         if not isinstance(idea, dict):
             raise ValueError("Each idea must be a JSON object.")
         text = idea.get("text")
         category = idea.get("category", "Unsorted")
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_IDEA_LENGTH:
+        fate = idea.get("fate", "open")
+        question_id = idea.get("question_id", "")
+        if not isinstance(text, str) or not trim(text) or len(text) > MAX_IDEA_LENGTH:
             raise ValueError(f"Each idea must contain 1 to {MAX_IDEA_LENGTH:,} characters.")
         if category not in IDEA_CATEGORIES:
             raise ValueError(f"Unknown idea category: {category!r}.")
+        if fate not in IDEA_FATES:
+            raise ValueError(f"Unknown idea fate: {fate!r}.")
+        if not isinstance(question_id, str) or len(question_id) > MAX_ID_LENGTH:
+            raise ValueError("An idea's question link must be a question id.")
         clean_ideas.append(
-            {"id": _check_id(idea.get("id"), "idea"), "text": _clean_text(text.strip()), "category": category}
+            {
+                "id": _check_id(idea.get("id"), "idea"),
+                "text": _clean_text(trim(text)),
+                "category": category,
+                "fate": fate,
+                # A link to a question that no longer exists is dropped, not an error.
+                "question_id": question_id if question_id in defaults else "",
+            }
         )
 
     clean_materials: list[dict[str, str]] = []
@@ -179,24 +236,68 @@ def validate_project_data(data: Any) -> dict[str, Any]:
         source = material.get("source", "Pasted material")
         if (
             not isinstance(text, str)
-            or not text.strip()
+            or not trim(text)
             or len(text) > MAX_MATERIAL_LENGTH
             or category not in IDEA_CATEGORIES
             or status not in MATERIAL_STATUSES
             or not isinstance(source, str)
-            or not source.strip()
+            or not trim(source)
             or len(source) > MAX_SOURCE_LENGTH
         ):
             raise ValueError("Each material must contain valid text, category, status, and source.")
         clean_materials.append(
             {
                 "id": _check_id(material.get("id"), "material"),
-                "text": _clean_text(text.strip()),
+                "text": _clean_text(trim(text)),
                 "category": category,
                 "status": status,
-                "source": _clean_text(source.strip()),
+                "source": _clean_text(trim(source)),
             }
         )
+
+    # Alternatives weighed for a decision (readme §5, §8): the trade-offs of the
+    # current answer, and other versions of it with their own trade-offs.
+    clean_comparisons: dict[str, dict[str, Any]] = {}
+    for question_id, comparison in comparisons.items():
+        if not isinstance(comparison, dict):
+            raise ValueError(f"Invalid comparison entry: {question_id!r}.")
+        alternatives = comparison.get("alternatives", [])
+        if not isinstance(alternatives, list) or len(alternatives) > MAX_ALTERNATIVES:
+            raise ValueError(f"Each decision can keep at most {MAX_ALTERNATIVES} alternatives.")
+        clean_alternatives = []
+        for alternative in alternatives:
+            if not isinstance(alternative, dict):
+                raise ValueError("Each alternative must be a JSON object.")
+            clean_alternatives.append(
+                {
+                    "id": _check_id(alternative.get("id"), "alternative"),
+                    "text": _note(alternative.get("text", ""), MAX_ANSWER_LENGTH, "An alternative"),
+                    "gains": _note(alternative.get("gains", ""), MAX_NOTE_LENGTH, "A trade-off note"),
+                    "costs": _note(alternative.get("costs", ""), MAX_NOTE_LENGTH, "A trade-off note"),
+                }
+            )
+        entry = {
+            "gains": _note(comparison.get("gains", ""), MAX_NOTE_LENGTH, "A trade-off note"),
+            "costs": _note(comparison.get("costs", ""), MAX_NOTE_LENGTH, "A trade-off note"),
+            "alternatives": clean_alternatives,
+        }
+        # Comparisons for questions this version does not know are dropped, not an error.
+        if question_id in defaults:
+            clean_comparisons[question_id] = entry
+
+    clean_consistency: dict[str, dict[str, str]] = {}
+    for check_id, check in consistency.items():
+        if not isinstance(check, dict):
+            raise ValueError(f"Invalid consistency check: {check_id!r}.")
+        status = check.get("status", "unchecked")
+        basis = check.get("basis", "")
+        if status not in CHECK_STATUSES:
+            raise ValueError(f"Unknown consistency check status: {status!r}.")
+        if not isinstance(basis, str) or len(basis) > MAX_ID_LENGTH:
+            raise ValueError("Invalid consistency check record.")
+        note = _note(check.get("note", ""), MAX_NOTE_LENGTH, "A consistency note")
+        if check_id in known_check_ids():
+            clean_consistency[check_id] = {"status": status, "note": note, "basis": basis}
 
     saved_at = data.get("saved_at")
     return {
@@ -205,6 +306,8 @@ def validate_project_data(data: Any) -> dict[str, Any]:
         "question_states": clean_question_states,
         "ideas": clean_ideas,
         "materials": clean_materials,
+        "comparisons": clean_comparisons,
+        "consistency": clean_consistency,
         "theme": theme,
         "saved_at": saved_at if isinstance(saved_at, str) else None,
         "revision": parse_revision(data.get("revision")) or 0,

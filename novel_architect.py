@@ -6,6 +6,27 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+# The characters JavaScript's String.prototype.trim() and /\s/ treat as whitespace.
+# The browser builds the same reports and exports (web/planner-logic.js), so text
+# is trimmed and collapsed the same way on both sides; Python's own str.strip()
+# differs (it removes U+001C-U+001F and U+0085 but keeps U+FEFF).
+JS_WHITESPACE = (
+    "\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_TO_SPACE = {ord(character): " " for character in JS_WHITESPACE}
+
+
+def trim(value: Any) -> str:
+    """Text without surrounding whitespace, as the browser's ``String(value).trim()``."""
+    return str(value or "").strip(JS_WHITESPACE)
+
+
+def collapse_whitespace(text: str) -> str:
+    """Runs of whitespace as single spaces, trimmed: the browser's ``split(/\\s+/)`` and join."""
+    return " ".join(part for part in text.translate(_TO_SPACE).split(" ") if part)
+
+
 def planning_label(value: str) -> str:
     """Human-readable label for a planning level or certainty (e.g. "Intentionally Unknown")."""
     return value.replace("_", " ").title()
@@ -16,7 +37,7 @@ def markdown_list_item(text: str, indent: str = "  ") -> str:
     first, *rest = text.splitlines() or [""]
     lines = [f"{indent}- {first}"]
     continuation = indent + "  "
-    lines.extend(f"{continuation}{line}" if line.strip() else "" for line in rest)
+    lines.extend(f"{continuation}{line}" if trim(line) else "" for line in rest)
     return "\n".join(lines)
 
 
@@ -25,6 +46,7 @@ class Question:
     question_id: str
     section: str
     prompt: str
+    label: str = ""
     definition: str = ""
     purpose: str = ""
     guidance: str = ""
@@ -168,6 +190,20 @@ def build_planning_stages() -> List[dict[str, str]]:
     from planner_content import build_planning_stages as get_stages
 
     return get_stages()
+
+
+def blueprint_sections() -> List[dict[str, Any]]:
+    """The fourteen parts of the master blueprint (readme §7) and the decisions in each."""
+    from planner_content import build_blueprint_sections
+
+    return build_blueprint_sections()
+
+
+def consistency_checks() -> List[dict[str, Any]]:
+    """Checks that put decisions depending on each other side by side (readme §6, §8)."""
+    from planner_content import build_consistency_checks
+
+    return build_consistency_checks()
 
 
 def question_catalog() -> List[dict[str, Any]]:

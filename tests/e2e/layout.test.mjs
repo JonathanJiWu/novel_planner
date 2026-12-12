@@ -54,6 +54,21 @@ test("every theme restyles the whole interface with readable text", async () => 
       // Regression: panels and dropdowns stayed black in the light themes.
       assert.equal(luminance(color) > 0.5, pageIsLight, `${theme}: ${name} matches the theme (${color})`);
     }
+    // The blueprint, the checks, and their status chips follow the theme too, with readable text.
+    for (const [button, selector, text] of [
+      ["#blueprint-button", ".blueprint-entry", ".blueprint-prompt"],
+      ["#blueprint-button", ".blueprint-entry", ".status-chip"],
+      ["#checks-button", ".check-card", ".check-prompt"],
+      ["#checks-button", ".check-decision", ".check-answer"],
+    ]) {
+      await page.click(button);
+      const colors = await page.$eval(selector, (element, inner) => ({
+        background: getComputedStyle(element).backgroundColor,
+        color: getComputedStyle(element.querySelector(inner)).color,
+      }), text);
+      assert.equal(luminance(colors.background) > 0.5, pageIsLight, `${theme}: ${selector} matches the theme`);
+      assert.ok(contrast(colors.color, colors.background) >= 4.5, `${theme}: ${text} contrast ${contrast(colors.color, colors.background)}`);
+    }
   }
   await context.close();
 });
@@ -122,8 +137,14 @@ test("on a computer, every page uses readable type, and Text size makes all of i
   });
   for (const [where, show] of [
     ["idea inbox", () => {}],
-    ["planning stage", () => page.click("#stage-nav .nav-item >> nth=1")],
+    ["planning stage", async () => {
+      await page.click("#stage-nav .nav-item >> nth=1");
+      await page.click('.question-card[data-question-id="story_identity"] .alternatives summary');
+    }],
     ["project overview", () => page.click("#overview-button")],
+    ["master blueprint", () => page.click("#blueprint-button")],
+    ["consistency checks", () => page.click("#checks-button")],
+    ["one question at a time", () => page.click("#focus-button")],
   ]) {
     await show();
     const report = await measure();

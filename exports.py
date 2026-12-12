@@ -10,8 +10,31 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from config import PROJECT_ROOT
-from novel_architect import NovelProject, build_planning_stages, planning_label, question_catalog
-from readiness import SECTIONS, assess, dimension_line, other_open_line, readiness_markdown, verdict
+from novel_architect import (
+    blueprint_sections,
+    build_planning_stages,
+    consistency_checks,
+    markdown_list_item,
+    planning_label,
+    question_catalog,
+    trim,
+)
+from project_data import CHECK_STATUS_LABELS, IDEA_FATE_LABELS
+from readiness import (
+    SECTIONS,
+    address_entries,
+    assess,
+    check_review,
+    checklist_lines,
+    dimension_line,
+    effective_state,
+    is_settled,
+    other_open_line,
+    readiness_lines,
+    to_review_line,
+    unplaced_ideas_line,
+    verdict,
+)
 
 
 logger = logging.getLogger("novel_architect.exports")
@@ -97,43 +120,227 @@ def pdf_markup(text: str) -> str:
     return marked.replace("\n", "<br/>")
 
 
-def _project_from_data(data: dict[str, Any]) -> NovelProject:
-    project = NovelProject.with_questions(data["title"])
-    for question_id, answer in data["answers"].items():
-        project.set_answer(question_id, answer)
-    for question_id, state in data.get("question_states", {}).items():
-        project.questions[question_id].planning_level = state["planning_level"]
-    return project
+# The Project Snapshot at the top of the blueprint: (label, question id).
+SNAPSHOT = (
+    ("Premise", "story_identity"),
+    ("Genre", "genre"),
+    ("Reading experience", "reading_experience"),
+    ("Intended audience", "target_audience"),
+    ("Tone and atmosphere", "tone_atmosphere"),
+    ("Protagonist", "protagonist"),
+    ("World system", "world_system"),
+    ("Central conflict", "central_conflict"),
+    ("Core theme", "core_theme"),
+    ("Style charter", "style_charter"),
+)
+# Ideas that found a place in this novel, as opposed to unplaced or set aside.
+PLACED_FATES = ("used", "adapted", "repositioned", "subplot")
+GAINS_LABEL = "What it gives the story"
+COSTS_LABEL = "What it costs or risks"
+STALE_NOTE = " (answers changed since this was judged)"
+
+
+def _text(value: Any) -> str:
+    return trim(value)
 
 
 def readiness_report(data: dict[str, Any]) -> dict[str, Any]:
-    return assess(data, question_catalog(), build_planning_stages())
+    return assess(data, question_catalog(), build_planning_stages(), consistency_checks())
+
+
+def alternatives_count(count: int) -> str:
+    return "1 alternative" if count == 1 else f"{count} alternatives"
+
+
+def blueprint_document(data: dict[str, Any]) -> dict[str, Any]:
+    """The master blueprint (readme §7) as data. web/planner-logic.js builds the same document."""
+    questions = question_catalog()
+    by_id = {question["question_id"]: question for question in questions}
+    stages = build_planning_stages()
+    stage_labels = {stage["title"]: stage["label"] for stage in stages}
+    checks = consistency_checks()
+    answers = data.get("answers") or {}
+    states = data.get("question_states") or {}
+    comparisons = data.get("comparisons") or {}
+    ideas = data.get("ideas") or []
+
+    def entry(question_id: str) -> dict[str, Any]:
+        question = by_id[question_id]
+        state = effective_state(question, states)
+        comparison = comparisons.get(question_id) or {}
+        alternatives = [
+            {"text": _text(item.get("text")), "gains": _text(item.get("gains")), "costs": _text(item.get("costs"))}
+            for item in comparison.get("alternatives") or []
+        ]
+        return {
+            "question_id": question_id,
+            "label": question["label"],
+            "prompt": question["prompt"],
+            "stage": stage_labels[question["section"]],
+            "answer": _text(answers.get(question_id)),
+            "planning_level": state["planning_level"],
+            "certainty": state["certainty"],
+            "settled": is_settled(question, answers, states),
+            "gains": _text(comparison.get("gains")),
+            "costs": _text(comparison.get("costs")),
+            "alternatives": [item for item in alternatives if item["text"] or item["gains"] or item["costs"]],
+        }
+
+    reviews = [(check, check_review(check, data)) for check in checks]
+    sections = []
+    for section in blueprint_sections():
+        part = {**section, "entries": [entry(question_id) for question_id in section["questions"]]}
+        if section["id"] == "integration":
+            part["subplot_ideas"] = [_text(idea.get("text")) for idea in ideas if idea.get("fate") == "subplot"]
+        elif section["id"] == "unresolved":
+            part["tensions"] = [
+                {"check_id": check["id"], "title": check["title"], "note": review["note"], "stale": review["stale"]}
+                for check, review in reviews
+                if review["status"] == "tension"
+            ]
+            choices = [entry(question["question_id"]) for question in questions]
+            part["open_choices"] = [
+                {"question_id": item["question_id"], "label": item["label"], "count": len(item["alternatives"])}
+                for item in choices
+                if item["alternatives"] and not item["settled"]
+            ]
+        elif section["id"] == "rules":
+            part["checks"] = [
+                {
+                    "check_id": check["id"],
+                    "title": check["title"],
+                    "status": review["status"],
+                    "status_label": CHECK_STATUS_LABELS[review["status"]],
+                    "note": review["note"],
+                    "stale": review["stale"],
+                }
+                for check, review in reviews
+                if review["status"] not in ("unchecked", "tension")
+            ]
+        sections.append(part)
+
+    def placed_in(idea: dict[str, Any]) -> str:
+        question = by_id.get(idea.get("question_id") or "")
+        return question["label"] if question and idea.get("fate") in PLACED_FATES else ""
+
+    return {
+        "title": data["title"],
+        "snapshot": [(label, _text(answers.get(question_id)) or "Not yet defined") for label, question_id in SNAPSHOT],
+        "sections": sections,
+        "report": assess(data, questions, stages, checks),
+        "ideas": [
+            {
+                "category": idea["category"],
+                "fate": idea.get("fate") or "open",
+                "fate_label": IDEA_FATE_LABELS[idea.get("fate") or "open"],
+                "placed_in": placed_in(idea),
+                "text": _text(idea["text"]),
+            }
+            for idea in ideas
+        ],
+        "materials": [
+            {
+                "category": material["category"],
+                "status_label": planning_label(material["status"]),
+                "source": _text(material["source"]),
+                "text": _text(material["text"]),
+            }
+            for material in data.get("materials") or []
+        ],
+        "method": [(stage["title"], stage["sources"]) for stage in stages],
+    }
+
+
+def _entry_markdown(entry: dict[str, Any]) -> list[str]:
+    lines = [
+        f"### {entry['label']}",
+        "",
+        entry["answer"] or "Not yet answered.",
+        "",
+        f"_{planning_label(entry['planning_level'])} · {planning_label(entry['certainty'])}_",
+        "",
+    ]
+    tradeoffs = [
+        markdown_list_item(f"{label}: {text}", "")
+        for label, text in ((GAINS_LABEL, entry["gains"]), (COSTS_LABEL, entry["costs"]))
+        if text
+    ]
+    if tradeoffs:
+        lines += [*tradeoffs, ""]
+    if entry["alternatives"]:
+        lines += ["Alternatives considered:", ""]
+        for alternative in entry["alternatives"]:
+            lines.append(markdown_list_item(alternative["text"] or "Not yet described.", ""))
+            lines += [
+                markdown_list_item(f"{label}: {text}", "  ")
+                for label, text in ((GAINS_LABEL, alternative["gains"]), (COSTS_LABEL, alternative["costs"]))
+                if text
+            ]
+        lines.append("")
+    return lines
+
+
+def _judged_markdown(title: str, note: str, stale: bool) -> list[str]:
+    lines = [markdown_list_item(title + (STALE_NOTE if stale else ""), "")]
+    if note:
+        lines.append(markdown_list_item(note, "  "))
+    return lines
 
 
 def build_markdown(data: dict[str, Any]) -> str:
-    project = _project_from_data(data)
-    markdown = project.to_markdown()
-    markdown += "\n" + readiness_markdown(readiness_report(data))
-    if data.get("question_states"):
-        markdown += "\n## Decision confidence\n\n"
-        for question_id, state in data["question_states"].items():
-            question = project.questions[question_id]
-            markdown += (
-                f"- **{question.prompt}** — {planning_label(state['planning_level'])}, "
-                f"{planning_label(state['certainty'])}\n"
-            )
-    if data["ideas"]:
-        markdown += "\n## Idea Inbox\n\n"
-        for idea in data["ideas"]:
-            markdown += f"### {idea['category']}\n\n{idea['text']}\n\n"
-    if data.get("materials"):
-        markdown += "\n## Original Materials\n\n"
-        for material in data["materials"]:
-            markdown += (
-                f"### {material['category']} — {planning_label(material['status'])}\n\n"
-                f"Source: {material['source']}\n\n{material['text']}\n\n"
-            )
-    return markdown
+    document = blueprint_document(data)
+    lines = [f"# {document['title']}", "", "## Project Snapshot", ""]
+    lines += [markdown_list_item(f"{label}: {value}", "") for label, value in document["snapshot"]]
+    lines.append("")
+    for section in document["sections"]:
+        lines += [f"## {section['number']}. {section['title']}", ""]
+        for entry in section["entries"]:
+            lines += _entry_markdown(entry)
+        if section.get("subplot_ideas"):
+            lines += ["### Ideas developed into subplots", ""]
+            lines += [markdown_list_item(text, "") for text in section["subplot_ideas"]]
+            lines.append("")
+        if section.get("tensions"):
+            lines += ["### Tensions to resolve", ""]
+            for tension in section["tensions"]:
+                lines += _judged_markdown(tension["title"], tension["note"], tension["stale"])
+            lines.append("")
+        if section.get("open_choices"):
+            lines += ["### Choices still open", ""]
+            lines += [
+                f"- {choice['label']}: {alternatives_count(choice['count'])} under consideration"
+                for choice in section["open_choices"]
+            ]
+            lines.append("")
+        if section.get("checks"):
+            lines += ["### Consistency checks", ""]
+            for check in section["checks"]:
+                lines += _judged_markdown(f"{check['title']} — {check['status_label']}", check["note"], check["stale"])
+            lines.append("")
+        if section["id"] == "checklist":
+            lines += [*checklist_lines(document["report"]), ""]
+    lines += [*readiness_lines(document["report"]), ""]
+    if document["ideas"]:
+        lines += ["## Appendix: Idea inbox", ""]
+        for idea in document["ideas"]:
+            lines += [f"### {idea['category']} — {idea['fate_label']}", ""]
+            if idea["placed_in"]:
+                lines += [f"Placed in: {idea['placed_in']}", ""]
+            lines += [idea["text"], ""]
+    if document["materials"]:
+        lines += ["## Appendix: Original materials", ""]
+        for material in document["materials"]:
+            lines += [
+                f"### {material['category']} — {material['status_label']}",
+                "",
+                f"Source: {material['source']}",
+                "",
+                material["text"],
+                "",
+            ]
+    lines += ["## Appendix: Planning method and sources", ""]
+    lines += [f"- {title}: {sources}" for title, sources in document["method"]]
+    return "\n".join(lines) + "\n"
 
 
 def build_pdf(data: dict[str, Any]) -> bytes:
@@ -217,68 +424,109 @@ def build_pdf(data: dict[str, Any]) -> bytes:
     meta = f"Exported {exported_at}"
     if data.get("revision"):
         meta += f" · revision {data['revision']}"
+    document = blueprint_document(data)
     story = [
-        paragraph(data["title"], "BlueprintTitle"),
+        paragraph(document["title"], "BlueprintTitle"),
         Paragraph("Novel Development Blueprint", styles["BlueprintSubtitle"]),
         Paragraph(escape(meta), styles["BlueprintMeta"]),
         Spacer(1, 0.2 * inch),
+        Paragraph("Contents", styles["BlueprintHeading"]),
     ]
-    project = _project_from_data(data)
-    grouped: dict[str, list[Any]] = {}
-    for question in project.questions.values():
-        grouped.setdefault(question.section, []).append(question)
-    stage_guides = {stage["title"]: stage for stage in build_planning_stages()}
-    story.append(Paragraph("Contents", styles["BlueprintHeading"]))
-    for section_name in grouped:
-        story.append(paragraph(section_name, "BlueprintBody", prefix="• "))
+    for section in document["sections"]:
+        story.append(paragraph(f"{section['number']}. {section['title']}", "BlueprintBody", prefix="• "))
+    story.append(paragraph("Ready to Write Chapter One?", "BlueprintBody", prefix="• "))
     story.append(PageBreak())
-    for section_name, questions in grouped.items():
-        story.append(paragraph(section_name, "BlueprintHeading"))
-        stage = stage_guides.get(section_name)
-        if stage:
-            story.append(paragraph(stage["purpose"], "BlueprintBody"))
-            story.append(Paragraph(
-                f"<b>Output:</b> {pdf_markup(stage['output'])}<br/>"
-                f"<b>Completion:</b> {pdf_markup(stage['completion'])}<br/>"
-                f"<b>Draws on:</b> {pdf_markup(stage['sources'])}",
-                styles["BlueprintBody"],
-            ))
-        for question in questions:
-            answer = question.answer.strip() or "Not yet answered"
-            state = data.get("question_states", {}).get(question.question_id, {})
-            status = planning_label(state.get("planning_level", question.planning_level))
-            certainty = planning_label(state.get("certainty", "needs_work"))
-            story.append(paragraph(question.prompt, "BlueprintQuestion"))
-            story.append(paragraph(answer, "BlueprintBody", prefix=f"<b>{escape(status)} · {escape(certainty)}</b><br/>"))
-    report = readiness_report(data)
+
+    story.append(Paragraph("Project Snapshot", styles["BlueprintHeading"]))
+    for label, value in document["snapshot"]:
+        story.append(paragraph(value, "BlueprintBody", prefix=f"<b>{escape(label)}:</b> "))
+
+    def bullet(text: str, depth: int = 0) -> Paragraph:
+        return paragraph(text, "BlueprintBody", prefix="&nbsp;" * (4 * depth) + "• ")
+
+    def judged(title: str, note: str, stale: bool) -> None:
+        story.append(bullet(title + (STALE_NOTE if stale else "")))
+        if note:
+            story.append(bullet(note, 1))
+
+    for section in document["sections"]:
+        story.append(paragraph(f"{section['number']}. {section['title']}", "BlueprintHeading"))
+        for entry in section["entries"]:
+            status = f"{planning_label(entry['planning_level'])} · {planning_label(entry['certainty'])}"
+            story.append(paragraph(entry["label"], "BlueprintQuestion"))
+            story.append(paragraph(entry["answer"] or "Not yet answered", "BlueprintBody", prefix=f"<b>{escape(status)}</b><br/>"))
+            for label, text in ((GAINS_LABEL, entry["gains"]), (COSTS_LABEL, entry["costs"])):
+                if text:
+                    story.append(paragraph(text, "BlueprintBody", prefix=f"<b>{escape(label)}:</b> "))
+            if entry["alternatives"]:
+                story.append(Paragraph("<b>Alternatives considered</b>", styles["BlueprintBody"]))
+                for alternative in entry["alternatives"]:
+                    story.append(bullet(alternative["text"] or "Not yet described."))
+                    for label, text in ((GAINS_LABEL, alternative["gains"]), (COSTS_LABEL, alternative["costs"])):
+                        if text:
+                            story.append(bullet(f"{label}: {text}", 1))
+        if section.get("subplot_ideas"):
+            story.append(Paragraph("Ideas developed into subplots", styles["BlueprintQuestion"]))
+            for text in section["subplot_ideas"]:
+                story.append(bullet(text))
+        if section.get("tensions"):
+            story.append(Paragraph("Tensions to resolve", styles["BlueprintQuestion"]))
+            for tension in section["tensions"]:
+                judged(tension["title"], tension["note"], tension["stale"])
+        if section.get("open_choices"):
+            story.append(Paragraph("Choices still open", styles["BlueprintQuestion"]))
+            for choice in section["open_choices"]:
+                story.append(bullet(f"{choice['label']}: {alternatives_count(choice['count'])} under consideration"))
+        if section.get("checks"):
+            story.append(Paragraph("Consistency checks", styles["BlueprintQuestion"]))
+            for check in section["checks"]:
+                judged(f"{check['title']} — {check['status_label']}", check["note"], check["stale"])
+        if section["id"] == "checklist":
+            report = document["report"]
+            items = [(item["done"], f"{item['stage']}: {item['prompt']}") for item in report["checklist"]]
+            items += [(False, f"Consistency: {tension['title']}") for tension in report["tensions"]]
+            for done, label in items or [(False, "No decisions are currently marked essential.")]:
+                story.append(paragraph(label, "BlueprintBody", prefix="☑ " if done else "☐ "))
+
+    report = document["report"]
     story.append(PageBreak())
     story.append(Paragraph("Ready to Write Chapter One?", styles["BlueprintHeading"]))
     story.append(paragraph(verdict(report), "BlueprintBody"))
     for dimension in report["dimensions"]:
-        story.append(paragraph(dimension_line(dimension), "BlueprintBody", prefix="• "))
+        story.append(bullet(dimension_line(dimension)))
     for key, heading in SECTIONS:
-        if report[key]:
+        entries = address_entries(report) if key == "address" else [f"{entry['stage']}: {entry['prompt']}" for entry in report[key]]
+        if entries:
             story.append(Paragraph(heading, styles["BlueprintQuestion"]))
-            for entry in report[key]:
-                story.append(paragraph(f"{entry['stage']}: {entry['prompt']}", "BlueprintBody", prefix="• "))
+            for text in entries:
+                story.append(bullet(text))
     if report["other_open"]:
         story.append(paragraph(other_open_line(report["other_open"]), "BlueprintBody"))
+    if report["to_review"]:
+        story.append(paragraph(to_review_line(report["to_review"]), "BlueprintBody"))
+    if report["unplaced_ideas"]:
+        story.append(paragraph(unplaced_ideas_line(report["unplaced_ideas"]), "BlueprintBody"))
     story.append(Paragraph("Your assessment", styles["BlueprintQuestion"]))
     story.append(paragraph(report["assessment"] or "Not yet written.", "BlueprintBody"))
-    story.append(Paragraph("Pre-drafting checklist", styles["BlueprintHeading"]))
-    for item in report["checklist"] or [{"done": False, "stage": "", "prompt": "No decisions are currently marked essential."}]:
-        mark = "☑" if item["done"] else "☐"
-        label = f"{item['stage']}: {item['prompt']}" if item["stage"] else item["prompt"]
-        story.append(paragraph(label, "BlueprintBody", prefix=f"{mark} "))
 
-    if data.get("ideas") or data.get("materials"):
+    if document["ideas"] or document["materials"]:
         story.append(PageBreak())
-        story.append(Paragraph("Collected Material", styles["BlueprintHeading"]))
-        for item in [*data.get("ideas", []), *data.get("materials", [])]:
-            status = planning_label(item.get("status", "idea"))
-            label = f"{item['category']} · {status} ({item.get('source', 'Idea inbox')})"
+    if document["ideas"]:
+        story.append(Paragraph("Appendix: Idea inbox", styles["BlueprintHeading"]))
+        for idea in document["ideas"]:
+            label = f"{idea['category']} · {idea['fate_label']}"
+            if idea["placed_in"]:
+                label += f" → {idea['placed_in']}"
             story.append(paragraph(label, "BlueprintQuestion"))
-            story.append(paragraph(item["text"], "BlueprintBody"))
+            story.append(paragraph(idea["text"], "BlueprintBody"))
+    if document["materials"]:
+        story.append(Paragraph("Appendix: Original materials", styles["BlueprintHeading"]))
+        for material in document["materials"]:
+            story.append(paragraph(f"{material['category']} · {material['status_label']} ({material['source']})", "BlueprintQuestion"))
+            story.append(paragraph(material["text"], "BlueprintBody"))
+    story.append(Paragraph("Appendix: Planning method and sources", styles["BlueprintHeading"]))
+    for title, sources in document["method"]:
+        story.append(paragraph(sources, "BlueprintBody", prefix=f"<b>{escape(title)}:</b> "))
 
     buffer = BytesIO()
     document = SimpleDocTemplate(
@@ -288,7 +536,7 @@ def build_pdf(data: dict[str, Any]) -> bytes:
         leftMargin=0.7 * inch,
         topMargin=0.7 * inch,
         bottomMargin=0.7 * inch,
-        title=data["title"],
+        title=document["title"],
         author="Novel Architect",
         initialFontName=fonts["regular"],
     )

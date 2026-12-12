@@ -136,6 +136,33 @@ def test_project_round_trip_and_revisions(client):
     assert loaded["question_states"]["story_identity"]["certainty"] == "provisional"
 
 
+
+def test_idea_fates_alternatives_and_judgments_are_saved(client):
+    headers = register(client)
+    ideas = [{"id": "idea-1", "text": "Twin archivists", "category": "Character", "fate": "subplot", "question_id": "subplots"}]
+    comparisons = {
+        "story_identity": {
+            "gains": "A clear hook",
+            "costs": "",
+            "alternatives": [{"id": "alt-1", "text": "The record forbids her", "gains": "Mystery", "costs": "Slower"}],
+        }
+    }
+    consistency = {"theme_and_change": {"status": "tension", "note": "Her change ignores the theme.", "basis": "abc123"}}
+    saved = client.put(
+        "/api/project",
+        json=project_payload(ideas=ideas, comparisons=comparisons, consistency=consistency),
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    loaded = client.get("/api/project", headers=headers).json()
+    assert loaded["ideas"] == ideas
+    assert loaded["comparisons"] == comparisons
+    assert loaded["consistency"] == consistency
+    markdown = client.get("/api/export", headers=headers).text
+    assert "### Ideas developed into subplots\n\n- Twin archivists\n" in markdown
+    assert "Alternatives considered:\n\n- The record forbids her\n" in markdown
+    assert "### Tensions to resolve\n\n- Does the protagonist’s change test the theme?" in markdown
+
 def test_stale_save_is_rejected_with_the_current_project(client):
     headers = register(client)
     client.put("/api/project", json=project_payload(), headers=headers)
@@ -173,6 +200,9 @@ def test_blank_title_does_not_block_saving(client):
         ({"materials": [{"id": "m", "text": "", "category": "Story", "status": "imported", "source": "a.txt"}]}, "Each material"),
         ({"theme": "neon"}, "Unknown theme"),
         ({"revision": -1}, "Revision"),
+        ({"ideas": [{"id": "i", "text": "x", "category": "Story", "fate": "lost"}]}, "Unknown idea fate"),
+        ({"comparisons": {"genre": {"alternatives": [{"id": f"a{n}"} for n in range(7)]}}}, "at most 6 alternatives"),
+        ({"consistency": {"theme_and_change": {"status": "maybe"}}}, "Unknown consistency check status"),
     ],
 )
 def test_invalid_projects_are_rejected_with_a_reason(client, change, message):
@@ -210,7 +240,7 @@ def test_exports_use_the_saved_project(client):
     assert markdown.status_code == 200
     assert markdown.headers["content-type"].startswith("text/markdown")
     assert "attachment" in markdown.headers["content-disposition"]
-    assert "  - Line one\n    Line two" in markdown.text
+    assert "### Story statement\n\nLine one\nLine two\n" in markdown.text
     assert "林黛玉" in markdown.text
 
     pdf = client.get("/api/export/pdf", headers=headers)

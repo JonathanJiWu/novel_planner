@@ -28,6 +28,15 @@
         <input id="project-title" class="project-title-input" maxlength="200" value="My Novel" autocomplete="off">
 
         <nav id="stage-nav" class="stage-nav" aria-label="Planning sections"></nav>
+        <button id="focus-button" class="nav-item utility-nav" type="button">
+          <span class="nav-number">◉</span><span>One question at a time</span>
+        </button>
+        <button id="checks-button" class="nav-item utility-nav" type="button">
+          <span class="nav-number">⇄</span><span>Consistency checks</span>
+        </button>
+        <button id="blueprint-button" class="nav-item utility-nav" type="button">
+          <span class="nav-number">▤</span><span>Master blueprint</span>
+        </button>
         <button id="overview-button" class="nav-item utility-nav" type="button">
           <span class="nav-number">◎</span><span>Project overview</span>
         </button>
@@ -134,20 +143,33 @@
           </div>
 
           <div class="section-heading">
-            <div><span class="eyebrow">YOUR COLLECTED MATERIAL</span><h2>Idea shelf <span id="idea-count" class="count-pill">0</span></h2></div>
-            <p>Nothing needs to be polished yet.</p>
+            <div><span class="eyebrow">YOUR COLLECTED MATERIAL</span><h2 id="idea-shelf-heading">Idea shelf <span id="idea-count" class="count-pill">0</span></h2></div>
+            <p id="idea-fate-summary">Nothing needs to be polished yet.</p>
+          </div>
+          <div id="idea-filter-wrap" class="idea-filter" hidden>
+            <label for="idea-filter">SHOW</label>
+            <select id="idea-filter">
+              <option value="all" data-label="Every idea">Every idea</option>
+              <option value="open" data-label="Not placed yet">Not placed yet</option>
+              <option value="placed" data-label="Placed in the plan">Placed in the plan</option>
+              <option value="aside" data-label="Set aside">Set aside</option>
+            </select>
           </div>
           <div id="idea-list" class="idea-list"></div>
           <div id="empty-ideas" class="empty-state">
             <span class="empty-icon">✳</span>
             <p>Your ideas will gather here.</p>
-            <span>Capture freely. You can re-file any idea under a different category later.</span>
+            <span>Capture freely. You can re-file any idea under a different category later, and decide where each one belongs as the plan takes shape.</span>
           </div>
+          <p id="no-matching-ideas" class="overview-empty" hidden>No ideas match this view.</p>
 
           <div class="continue-card">
             <div class="continue-icon">✎</div>
             <div><strong>Ready to give an idea a little shape?</strong><p>Move into the guided planner whenever you’re ready. You can keep collecting ideas at any time.</p></div>
-            <button id="continue-planning" class="text-button" type="button"><span id="continue-planning-label">Begin planning</span> <span>→</span></button>
+            <div class="continue-actions">
+              <button id="continue-planning" class="text-button" type="button"><span id="continue-planning-label">Begin planning</span> <span>→</span></button>
+              <button id="continue-focus" class="text-button continue-focus" type="button">Or take it one question at a time</button>
+            </div>
           </div>
         </section>
 
@@ -181,6 +203,89 @@
             <p>Novel Architect organizes planning with <em>The Unified Novel-Writing Cookbook</em>. Methods credited to Lisa Cron (<em>Story Genius</em>), Jessica Brody (<em>Save the Cat! Writes a Novel</em>), and K.M. Weiland (<em>Structuring Your Novel</em> and the <em>Structuring Your Novel Workbook</em>) are paraphrased summaries of their widely known principles, not quotations. Each stage names the sources it draws on and where the authors differ.</p>
             <p>Questions, exercises, examples, and worksheets are original to this planner; notes marked “Planner synthesis” are its own combination of those ideas. The planner never writes answers for you: every decision, status, and assessment here is yours.</p>
           </details>
+        </section>
+
+        <section id="blueprint-page" class="page-section">
+          <div class="eyebrow"><span class="eyebrow-line"></span> MASTER BLUEPRINT</div>
+          <h1 id="blueprint-title">My Novel</h1>
+          <p class="intro-copy">Your whole plan in the fourteen parts of a novel blueprint: every decision, the alternatives you weighed, and what is still open. It is the same document the export creates.</p>
+          <div class="blueprint-toolbar">
+            <div class="blueprint-show">
+              <label for="blueprint-show">SHOW</label>
+              <select id="blueprint-show">
+                <option value="all">Every decision</option>
+                <option value="written">Only what is written</option>
+              </select>
+            </div>
+            <div class="blueprint-toolbar-actions">
+              <button id="blueprint-export" class="secondary-button" type="button">↓ Export writing plan</button>
+              <button id="blueprint-print" class="secondary-button" type="button">↓ Export PDF</button>
+            </div>
+          </div>
+          <div id="blueprint-verdict" class="blueprint-verdict">
+            <span class="guide-label">READY TO WRITE CHAPTER ONE?</span>
+            <p id="blueprint-verdict-text"></p>
+            <button id="blueprint-readiness" class="text-button" type="button">See the full assessment →</button>
+          </div>
+          <section class="blueprint-snapshot-panel" aria-labelledby="blueprint-snapshot-title">
+            <h2 id="blueprint-snapshot-title">Project snapshot</h2>
+            <dl id="blueprint-snapshot" class="blueprint-snapshot"></dl>
+          </section>
+          <nav class="blueprint-contents-panel" aria-labelledby="blueprint-contents-title">
+            <h2 id="blueprint-contents-title">Contents</h2>
+            <ol id="blueprint-contents" class="blueprint-contents"></ol>
+          </nav>
+          <div id="blueprint-sections" class="blueprint-sections"></div>
+        </section>
+
+        <section id="checks-page" class="page-section">
+          <div class="eyebrow"><span class="eyebrow-line"></span> CONSISTENCY CHECKS</div>
+          <h1>Do your decisions <em>fit together?</em></h1>
+          <p class="intro-copy">Each check sets decisions that depend on each other side by side. Read them together and record what you find: a tension stays on the list to address before drafting, and a deliberate one is simply noted. If you change an answer later, the check asks for another look.</p>
+          <p id="checks-summary" class="overview-summary"></p>
+          <div id="check-list" class="check-list"></div>
+        </section>
+
+        <section id="focus-page" class="page-section">
+          <div class="eyebrow"><span class="eyebrow-line"></span> ONE QUESTION AT A TIME</div>
+          <h1 id="focus-heading">One decision, <em>then the next.</em></h1>
+          <p class="intro-copy">Work through what is still open, one question at a time and in planning order. Prerequisites come first, and you can skip anything and come back to it.</p>
+          <div class="focus-toolbar">
+            <label for="focus-scope">WORK THROUGH</label>
+            <select id="focus-scope">
+              <option value="essential">Essential decisions still open</option>
+              <option value="open">Every open decision</option>
+            </select>
+          </div>
+          <div id="focus-session">
+            <div class="focus-progress-block">
+              <p id="focus-progress" class="focus-progress"></p>
+              <div class="progress-track focus-track" role="presentation"><div id="focus-bar"></div></div>
+            </div>
+            <div id="focus-card" class="focus-card"></div>
+            <div class="page-navigation focus-navigation">
+              <button id="focus-previous" class="secondary-button" type="button">← Previous</button>
+              <button id="focus-next" class="primary-button" type="button">Next question →</button>
+            </div>
+          </div>
+          <div id="focus-empty" class="focus-message" hidden>
+            <span class="empty-icon">✓</span>
+            <p id="focus-empty-text"></p>
+            <div class="focus-message-actions">
+              <button id="focus-include-all" class="secondary-button" type="button">Include every open decision</button>
+              <button class="secondary-button focus-readiness" type="button">See readiness</button>
+            </div>
+          </div>
+          <div id="focus-done" class="focus-message" hidden>
+            <span class="empty-icon">✓</span>
+            <h2>Round complete.</h2>
+            <p id="focus-done-text"></p>
+            <div class="focus-message-actions">
+              <button id="focus-restart" class="primary-button" type="button">Start a new round</button>
+              <button class="secondary-button focus-readiness" type="button">See readiness</button>
+              <button id="focus-resume" class="text-button" type="button">Back to the last question</button>
+            </div>
+          </div>
         </section>
 
         <section id="admin-page" class="page-section">

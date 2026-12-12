@@ -2,13 +2,20 @@
 import json
 from pathlib import Path
 
-from novel_architect import build_planning_stages, question_catalog
+from novel_architect import blueprint_sections, build_planning_stages, consistency_checks, question_catalog
 
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
+
+
+def blueprint() -> dict:
+    return {"sections": blueprint_sections(), "checks": consistency_checks()}
+
+
 STATIC_FILES = {
     "questions.json": question_catalog,
     "stages.json": build_planning_stages,
+    "blueprint.json": blueprint,
 }
 
 

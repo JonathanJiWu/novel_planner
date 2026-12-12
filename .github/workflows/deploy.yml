@@ -50,8 +50,9 @@ jobs:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
           for attempt in $(seq 1 30); do
-            if curl --silent --fail "${PAGE_URL}planner-logic.js" | grep -q "buildMarkdown" \
-              && curl --silent --fail "${PAGE_URL}questions.json" | grep -q "story_identity"; then
+            if curl --silent --fail "${PAGE_URL}planner-logic.js" | grep -q "blueprintDocument" \
+              && curl --silent --fail "${PAGE_URL}questions.json" | grep -q "story_identity" \
+              && curl --silent --fail "${PAGE_URL}blueprint.json" | grep -q "promise_and_ending"; then
               echo "GitHub Pages is serving a working build at ${PAGE_URL}"
               exit 0
             fi

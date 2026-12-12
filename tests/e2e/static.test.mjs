@@ -130,11 +130,11 @@ test("exports produce the full blueprint and a printable plan with the readiness
   assert.equal((await page.textContent("#export-pdf")).trim(), "↓  Print or save as PDF");
 
   const markdown = (await download(page, "#export-markdown")).toString("utf8");
-  assert.ok(markdown.startsWith("# Printable Novel\n"));
-  assert.ok(markdown.includes("### Stage A — Story Identity"));
-  assert.ok(markdown.includes("  - Line one\n    Line two\n"));
+  assert.ok(markdown.startsWith("# Printable Novel\n\n## Project Snapshot\n"));
+  assert.ok(markdown.includes("## 1. Novel identity and premise"));
+  assert.ok(markdown.includes("### Story statement\n\nLine one\nLine two\n"));
+  assert.ok(markdown.includes("## 14. Checklist of requirements before drafting"));
   assert.ok(markdown.includes("## Ready to Write Chapter One?"));
-  assert.ok(markdown.includes("## Pre-drafting checklist"));
 
   await page.evaluate(() => {
     window.__printed = [];
@@ -145,7 +145,7 @@ test("exports produce the full blueprint and a printable plan with the readiness
   assert.deepEqual(await page.evaluate(() => window.__printed), [true]);
   const printView = await page.textContent("#print-view");
   assert.ok(printView.includes("Printable Novel"));
-  assert.ok(printView.includes("Stage J — Continuity & Readiness"));
+  assert.ok(printView.includes("14. Checklist of requirements before drafting"));
   assert.ok(printView.includes("Ready to Write Chapter One?"));
   assert.ok(printView.includes("Line one\nLine two"));
   await context.close();

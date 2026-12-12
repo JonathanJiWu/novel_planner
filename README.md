@@ -23,20 +23,28 @@ Every stage includes a purpose, exercise, useful output, completion standard, de
 
 The planner follows `readme.txt` as its blueprint: the five planning statuses (essential, important, optional, deferred, intentionally unknown) are explained in the app, and the project overview and every export end with a **Ready to Write Chapter One?** assessment and a pre-drafting checklist, built only from your own decisions.
 
+## From scattered answers to a blueprint you can draft from
+
+- **The Master Blueprint**: your plan arranged as the fourteen parts `readme.txt` §7 calls for, from *Novel identity and premise* to *Checklist of requirements before drafting*, with a project snapshot and a table of contents. Read it on screen (menu › **▤ Master blueprint**), edit any entry in place, and export it: the Markdown, PDF, and print versions follow the same fourteen parts.
+- **Give every idea a fate**: each idea in the inbox is *not placed yet*, *used*, *adapted*, *repositioned*, *developed into a subplot*, *saved for another work*, or *removed from this novel*. The notes beside a stage offer **Add to an answer…**, which adds the idea to that answer and records where it went; the inbox can be filtered by fate, and the readiness report counts ideas still waiting for a place.
+- **Weigh alternatives instead of overwriting**: under any answer, **⇄ Compare alternatives** keeps what the current answer gives the story and what it costs, beside up to six other versions with their own trade-offs. **Use this instead** swaps one in and keeps the replaced answer as an alternative, so nothing is lost. A decision with alternatives stays listed as a choice still open until you settle it.
+- **Check that linked decisions agree**: ten consistency checks put decisions that depend on each other side by side (the ending and the promise, the protagonist's change and the theme, the opposition and what the protagonist wants, the world's rules and the plot, …). You judge each one: *they fit together*, *needs resolving*, *deliberate tension*, or *doesn't apply*. A tension stays on the pre-drafting checklist until you resolve it or mark it deliberate, and a judgment is flagged for another look when an answer it compared changes.
+- **One question at a time**: a focus mode (menu › **◉ One question at a time**) that walks through the essential decisions still open, or every open decision, one card at a time, with the questions a later answer builds on first.
+
 ## Built for the messy beginning
 
 - **Start right away**: no account needed. Your work is saved in this browser, and you can sign in whenever you like; everything you wrote comes with you
 - **Sync with an account, for free**: with a free Supabase project, the website and the Android app offer sign-in with email, a sign-in link, Google, or GitHub, and keep each person's project in sync across devices (see [Accounts and cloud sync](#accounts-and-cloud-sync-for-the-website-and-the-app))
 - **Write at length**: answer fields grow as you type, and any answer, idea, or note opens in a full-screen editor with a word count
 - **Plan on your phone**: a phone layout with a menu drawer, large type, and finger-sized controls, plus an [Android app](#android-app) that works offline
-- **Capture ideas quickly** in a categorized idea inbox, and re-file them later
+- **Capture ideas quickly** in a categorized idea inbox, re-file them later, and record where each one ended up
 - **Import existing notes** from one or more `.txt` or Markdown files (long files are split into parts)
 - **Keep source material intact** without accidentally turning it into a final decision
 - **Mark every choice** as essential, important, optional, deferred, or intentionally unknown
 - **Track confidence** as needs development, provisional, or settled
 - **Search your project** across planning answers, ideas, and source material, and jump back to any answer
 - **Watch your progress** as essential decisions become settled (deferring or downgrading a decision removes it from the target)
-- **Export a blueprint** as Markdown or PDF (PDF exports keep Chinese, Japanese, Korean, Cyrillic, and Greek text)
+- **Export the Master Blueprint** as Markdown or PDF (PDF exports keep Chinese, Japanese, Korean, Cyrillic, and Greek text)
 - **Choose a comfortable look**: Dark mode, Bright mode, or Parchment mode (warm, textured like old sheepskin parchment), and a text size (Standard, Large, or Extra large) for each device; text also follows the browser's own font-size setting
 - **Never lose work silently**: every keystroke is kept as a draft right away and the project saves moments later (at once when you change pages or leave), with retries, a warning before closing with unsaved changes, recovery of text typed just before a crash, and a conflict prompt when the same project was changed in another tab or device
 
@@ -152,7 +160,7 @@ Never place service-role keys, `AUTH_SECRET`, or SMTP credentials in the browser
 
 ## Android app
 
-**[Download the APK](https://github.com/JonathanJiWu/novel_planner/raw/main/releases/novel-architect.apk)** (version 1.1.0, Android 7.0 or later; details and checksum in [`releases/`](releases/README.md)). The website's menu links to it too.
+**[Download the APK](https://github.com/JonathanJiWu/novel_planner/raw/main/releases/novel-architect.apk)** (version 1.3.0, Android 7.0 or later; details and checksum in [`releases/`](releases/README.md)). The website's menu links to it too.
 
 ### Install
 
@@ -160,7 +168,7 @@ Never place service-role keys, `AUTH_SECRET`, or SMTP credentials in the browser
 2. The first time, Android asks you to allow installing apps from that source (your browser or Files app): allow it, go back, and tap **Install**.
 3. The app is not from the Play Store, so Google Play Protect may warn that it doesn't recognize the developer: choose **More details › Install anyway**.
 
-To update, install a newer APK over the old one; your work stays. (Updates must be signed with the same key as the installed app.)
+To update, install a newer APK over the old one; your work stays. (Updates must be signed with the same key as the installed app.) If you sign in on several devices, update the app on each: version 1.2.2 and earlier do not know about weighed alternatives and consistency judgments, and a save from them drops those two parts of the project.
 
 ### What it does
 
@@ -205,7 +213,7 @@ npx playwright install chromium
 npm test                            # browser-logic unit tests + end-to-end journeys
 ```
 
-The end-to-end suite starts real servers (local, account-based, and the static Pages build) and drives Chromium through the main journeys: autosave and reload, imports, conflicts between tabs, sign-in and sign-out, expired sessions, administration, exports, themes, and the phone layout. Set `PYTHON` if your Python interpreter is not `python3`.
+The end-to-end suite starts real servers (local, account-based, and the static Pages build) and drives Chromium through the main journeys: autosave and reload, imports, conflicts between tabs, sign-in and sign-out, expired sessions, administration, exports, themes, and the phone layout. `tests/e2e/blueprint.test.mjs` covers idea fates, alternatives, the consistency checks, one question at a time, and the Master Blueprint page. Set `PYTHON` if your Python interpreter is not `python3`.
 
 `tests/e2e/cloud.test.mjs` runs the website and the Android app with accounts turned on against [`tests/e2e/fake-supabase.mjs`](tests/e2e/fake-supabase.mjs), a stand-in for Supabase's Auth and database API: signing up and in, Google/GitHub sign-in (completed and cancelled), sign-in and confirmation links, syncing and conflicts between two devices, privacy between accounts, expired sessions, offline use, and the Android app's browser sign-in. The database functions themselves are tested on PostgreSQL by `tests/test_supabase_schema.py`.
 
@@ -218,7 +226,8 @@ The end-to-end suite starts real servers (local, account-based, and the static P
 - [`novel_architect.py`](novel_architect.py): planning model, question catalog, and command-line application
 - [`planner_content.py`](planner_content.py): stage guides and the question bank
 - [`project_data.py`](project_data.py): the project document format, limits, and validation
-- [`exports.py`](exports.py): Markdown and PDF exports
+- [`exports.py`](exports.py): the Master Blueprint as Markdown and PDF
+- [`readiness.py`](readiness.py): the Ready to Write Chapter One? assessment and the consistency checks' review state
 - [`web_app.py`](web_app.py): single-user local server
 - [`app.py`](app.py): production API (FastAPI)
 - [`auth.py`](auth.py), [`auth_store.py`](auth_store.py): sessions, built-in accounts, migrations

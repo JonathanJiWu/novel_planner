@@ -39,7 +39,10 @@ const STORAGE_KEYS = Object.freeze({
   migratedProject: "novel-architect-project-migrated",
   theme: "novel-architect-theme",
   handledSignInCode: "novel-architect-handled-sign-in-code",
+  textSize: "novel-architect-text-size",
 });
+// Text size is a preference of this device (styles.css scales every font size from it).
+const TEXT_SIZES = Object.freeze(["standard", "large", "xlarge"]);
 const AUTH_COPY = Object.freeze({
   account: "Sign in or create an account to keep your project with your account and open it on any device. "
     + "Anything you wrote before signing in comes with you.",
@@ -837,6 +840,14 @@ function applyTheme() {
   $("#theme-select").value = theme;
   writeStorage(STORAGE_KEYS.theme, theme);
   applySystemColors(theme);
+}
+
+function applyTextSize(size) {
+  const textSize = TEXT_SIZES.includes(size) ? size : "standard";
+  if (textSize === "standard") delete document.documentElement.dataset.textSize;
+  else document.documentElement.dataset.textSize = textSize;
+  $("#text-size-select").value = textSize;
+  writeStorage(STORAGE_KEYS.textSize, textSize === "standard" ? null : textSize);
 }
 
 /* Match the browser's address bar and Android's status and navigation bar icons to the theme. */
@@ -2904,6 +2915,7 @@ function bindUi() {
     showAdmin();
   });
   $("#refresh-admin").addEventListener("click", loadAdminProjects);
+  $("#text-size-select").addEventListener("change", (event) => applyTextSize(event.target.value));
   $("#theme-select").addEventListener("change", (event) => {
     state.theme = event.target.value;
     applyTheme();
@@ -2994,6 +3006,7 @@ async function initialize() {
     document.documentElement.dataset.theme = storedTheme;
   }
   applySystemColors(Logic.THEMES.includes(storedTheme) ? storedTheme : "dark");
+  applyTextSize(readStorage(STORAGE_KEYS.textSize));
   if (Native.isNative) setupNativeShell();
   bindUi();
   setStatus("Loading project…", "pending");

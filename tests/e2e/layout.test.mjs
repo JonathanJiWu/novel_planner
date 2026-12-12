@@ -95,3 +95,50 @@ test("the phone layout fits the screen and keeps export and the project name in 
   }
   await context.close();
 });
+
+test("on a computer, every page uses readable type, and Text size makes all of it larger", async () => {
+  const { context, page } = await newPage(browser);
+  await page.goto(server.url);
+  await waitForSaved(page);
+  await addIdea(page, "An idea that should be easy to read.");
+  const measure = () => page.evaluate(() => {
+    const visible = (element) => {
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return box.width && box.height && style.visibility !== "hidden" && style.display !== "none" && !element.closest("dialog:not([open])");
+    };
+    const size = (element) => parseFloat(getComputedStyle(element).fontSize);
+    const name = (element) => `${element.tagName.toLowerCase()}.${String(element.className).trim().replace(/\s+/g, ".")} ${size(element)}px`;
+    const withText = [...document.querySelectorAll("body *")]
+      .filter((element) => visible(element) && [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim()));
+    const reading = [...document.querySelectorAll(
+      ".intro-copy, .question-meta, .guide-block p, .stage-standard p, .idea-text, .overview-card p, .readiness-verdict, "
+      + ".continue-card p, .nav-item, .question-card textarea, #idea-text, .export-link",
+    )].filter(visible);
+    return {
+      small: withText.filter((element) => size(element) < 12).map(name),
+      smallReading: reading.filter((element) => size(element) < 15).map(name),
+    };
+  });
+  for (const [where, show] of [
+    ["idea inbox", () => {}],
+    ["planning stage", () => page.click("#stage-nav .nav-item >> nth=1")],
+    ["project overview", () => page.click("#overview-button")],
+  ]) {
+    await show();
+    const report = await measure();
+    assert.deepEqual(report.small, [], `${where}: no text under 12px`);
+    assert.deepEqual(report.smallReading, [], `${where}: reading text at least 15px`);
+  }
+
+  const introSize = () => page.$eval("#overview-page .intro-copy", (element) => parseFloat(getComputedStyle(element).fontSize));
+  const standard = await introSize();
+  await page.selectOption("#text-size-select", "xlarge");
+  assert.equal(Math.round(await introSize()), Math.round(standard * 1.3), "Extra large scales the text by 130%");
+  await page.reload();
+  await waitForSaved(page);
+  assert.equal(await page.inputValue("#text-size-select"), "xlarge", "the choice is remembered on this device");
+  assert.equal(Math.round(await introSize()), Math.round(standard * 1.3));
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});

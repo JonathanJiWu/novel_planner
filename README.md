@@ -37,7 +37,7 @@ The planner follows `readme.txt` as its blueprint: the five planning statuses (e
 - **Search your project** across planning answers, ideas, and source material, and jump back to any answer
 - **Watch your progress** as essential decisions become settled (deferring or downgrading a decision removes it from the target)
 - **Export a blueprint** as Markdown or PDF (PDF exports keep Chinese, Japanese, Korean, Cyrillic, and Greek text)
-- **Choose a comfortable look**: Dark mode, Bright mode, or Parchment mode (warm, textured like old sheepskin parchment)
+- **Choose a comfortable look**: Dark mode, Bright mode, or Parchment mode (warm, textured like old sheepskin parchment), and a text size (Standard, Large, or Extra large) for each device; text also follows the browser's own font-size setting
 - **Never lose work silently**: every keystroke is kept as a draft right away and the project saves moments later (at once when you change pages or leave), with retries, a warning before closing with unsaved changes, recovery of text typed just before a crash, and a conflict prompt when the same project was changed in another tab or device
 
 ## Ways to run it

@@ -40,6 +40,8 @@ const STORAGE_KEYS = Object.freeze({
   theme: "novel-architect-theme",
   handledSignInCode: "novel-architect-handled-sign-in-code",
   textSize: "novel-architect-text-size",
+  screen: "novel-architect-screen",
+  editorGuide: "novel-architect-editor-guide",
 });
 // Text size is a preference of this device (styles.css scales every font size from it).
 const TEXT_SIZES = Object.freeze(["standard", "large", "xlarge"]);
@@ -84,6 +86,15 @@ const HERE = Native.isNative ? "this device" : "this browser";
 const phoneLayout = window.matchMedia("(max-width: 780px), (pointer: coarse)");
 // Writing fields grow with their text through CSS where supported (see styles.css).
 const AUTO_SIZING = Boolean(window.CSS && typeof window.CSS.supports === "function" && window.CSS.supports("field-sizing", "content"));
+/*
+ * On phones and tablets most answers are spoken through the keyboard's own
+ * microphone (Gboard voice typing and its Rambler mode, or any other voice
+ * keyboard), so writing opens as a full-screen space to speak into. The app
+ * never rewrites a field while it is being written in, so dictated text
+ * arrives untouched.
+ */
+const VOICE_FIRST = Native.isNative || window.matchMedia("(pointer: coarse)").matches;
+const VOICE_HINT = "Tap the microphone on your keyboard to speak. Pauses are fine: your words are saved as they arrive.";
 
 const state = Logic.emptyProject();
 let questionBank = [];
@@ -878,6 +889,77 @@ function applyTextSize(size) {
   writeStorage(STORAGE_KEYS.textSize, textSize === "standard" ? null : textSize);
 }
 
+/*
+ * Keeping the screen on while the planner is open (a preference of this device;
+ * on at first on phones and tablets). The Android app sets the window's
+ * keep-screen-on flag, which needs no permission and lasts only while the app
+ * is in front. Browsers use a screen wake lock, which they grant without asking
+ * and drop whenever the page is hidden, so it is taken again on return.
+ */
+const SCREEN_MODES = Object.freeze(["awake", "auto"]);
+const screenWake = { wanted: false, lock: null, requesting: false };
+
+function screenWakeSupported() {
+  return Boolean(Native.shell) || Boolean(navigator.wakeLock && typeof navigator.wakeLock.request === "function");
+}
+
+function screenMode() {
+  const saved = readStorage(STORAGE_KEYS.screen);
+  if (SCREEN_MODES.includes(saved)) return saved;
+  return VOICE_FIRST ? "awake" : "auto";
+}
+
+function applyScreenMode(mode, { remember = false } = {}) {
+  const chosen = SCREEN_MODES.includes(mode) ? mode : screenMode();
+  if (remember) writeStorage(STORAGE_KEYS.screen, chosen);
+  $("#screen-select").value = chosen;
+  $("#screen-picker").hidden = !screenWakeSupported();
+  screenWake.wanted = chosen === "awake";
+  if (Native.shell) {
+    Promise.resolve(Native.shell.keepScreenOn({ enabled: screenWake.wanted })).catch((error) => console.error(error));
+    return;
+  }
+  if (screenWake.wanted) holdScreenOn();
+  else releaseScreen();
+}
+
+async function holdScreenOn() {
+  if (Native.shell || !screenWake.wanted || screenWake.lock || screenWake.requesting) return;
+  if (!navigator.wakeLock || document.visibilityState !== "visible") return;
+  screenWake.requesting = true;
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    if (!screenWake.wanted) {
+      lock.release().catch(() => {});
+      return;
+    }
+    screenWake.lock = lock;
+    lock.addEventListener("release", () => {
+      if (screenWake.lock === lock) screenWake.lock = null;
+    });
+  } catch {
+    // Refused for now (battery saver, for example): asked again on the next tap or return to the page.
+  } finally {
+    screenWake.requesting = false;
+  }
+}
+
+function releaseScreen() {
+  const { lock } = screenWake;
+  screenWake.lock = null;
+  if (lock) lock.release().catch(() => {});
+}
+
+/* Phones and tablets: the buttons into the full-screen editor invite speaking as well as typing. */
+function applyVoiceFirst() {
+  if (!VOICE_FIRST) return;
+  document.documentElement.dataset.voice = "first";
+  const capture = $("#capture-expand");
+  capture.classList.add("voice-answer");
+  capture.replaceChildren(micIcon(), element("span", "", "Speak or type"));
+  capture.setAttribute("aria-label", "Speak or type in full screen");
+}
+
 /* Match the browser's address bar and Android's status and navigation bar icons to the theme. */
 function applySystemColors(theme) {
   const meta = document.querySelector('meta[name="theme-color"]');
@@ -1295,16 +1377,19 @@ function addNoteToAnswer(note, question) {
     : `Added to “${question.label}”.`);
 }
 
-function questionContext(question, promptsById) {
+function questionContext(question, promptsById, { full = false } = {}) {
   const dependencies = question.dependencies || [];
   if (!dependencies.length) return null;
   const answered = dependencies.filter((id) => Logic.answerText(state.answers, id)).length;
-  const details = element("details", "question-context");
+  const details = element("details", full ? "question-context context-full" : "question-context");
+  // One question at a time opens it, with each earlier answer in full.
+  details.open = full;
   details.append(element("summary", "", `What you've already decided (${answered} of ${dependencies.length} answered)`));
   dependencies.forEach((id) => {
     const answer = Logic.answerText(state.answers, id);
     const item = element("p", "context-item");
-    item.append(element("strong", "", promptsById.get(id) || id), element("span", answer ? "" : "context-missing", answer ? excerpt(answer) : "Not answered yet."));
+    const shown = answer ? (full ? answer : excerpt(answer)) : "Not answered yet.";
+    item.append(element("strong", "", promptsById.get(id) || id), element("span", answer ? "context-answer" : "context-missing", shown));
     details.append(item);
   });
   return details;
@@ -1326,11 +1411,97 @@ function answerHelp(question) {
   return details;
 }
 
-/* One decision: its planning status, answer, alternatives, and guidance (stage pages and One question at a time). */
-function buildQuestionCard(question, promptsById) {
+/* A worksheet's prompts as points to cover: one per line, a table by its column names. */
+function worksheetPoints(template) {
+  return String(template || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[|\s]*$/.test(line))
+    .map((line) => line.replace(/\s*\|\s*/g, " · ").replace(/\s+/g, " ").replace(/:$/, ""));
+}
+
+/*
+ * Everything the planner says about a question, in full and in the order it is
+ * useful: how to approach it, what to cover, what separates a strong answer
+ * from a weak one, an example, and what it feeds. With meaning, it starts with
+ * what the question means and why it matters (the full-screen editor, which has
+ * no room for the card's description).
+ */
+function questionGuide(question, { meaning = false } = {}) {
+  const guide = element("dl", "question-guide");
+  [
+    ...(meaning ? [["What this means", question.definition], ["Why it matters", question.purpose]] : []),
+    ["How to approach it", question.guidance],
+    ["Points to cover", worksheetPoints(question.template)],
+    ["A strong answer", question.strong],
+    ["A common weak answer", question.weak],
+    ["Example", question.examples],
+    ["This connects to", question.affects],
+  ].forEach(([label, content]) => {
+    if (!content || !content.length) return;
+    const item = element("div", "guide-item");
+    const description = element("dd");
+    if (Array.isArray(content)) {
+      const list = element("ul", "guide-points");
+      content.forEach((point) => list.append(element("li", "", point)));
+      description.append(list);
+    } else {
+      description.textContent = content;
+    }
+    item.append(element("dt", "", label), description);
+    guide.append(item);
+  });
+  return guide;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgNode(tag, attributes) {
+  const node = document.createElementNS(SVG_NS, tag);
+  Object.entries(attributes).forEach(([name, value]) => node.setAttribute(name, String(value)));
+  return node;
+}
+
+function micIcon() {
+  const icon = svgNode("svg", { viewBox: "0 0 24 24", class: "mic-icon", "aria-hidden": "true", focusable: "false" });
+  icon.append(
+    svgNode("rect", { x: 9, y: 3, width: 6, height: 11, rx: 3, fill: "currentColor" }),
+    svgNode("path", {
+      d: "M6 11a6 6 0 0 0 12 0M12 17v4M9 21h6", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round",
+    }),
+  );
+  return icon;
+}
+
+/*
+ * The way into the full-screen editor. On phones and tablets it invites speaking
+ * (the keyboard's microphone does the listening); the round's card makes it the
+ * main action.
+ */
+function answerEditorButton(prominent) {
+  const button = element("button", "text-button expand-answer");
+  button.type = "button";
+  if (VOICE_FIRST) {
+    button.classList.add("voice-answer");
+    if (prominent) button.classList.replace("text-button", "voice-answer-main");
+    button.append(micIcon(), element("span", "", "Speak or type your answer"));
+  } else {
+    button.textContent = "⤢ Write in full screen";
+  }
+  return button;
+}
+
+/*
+ * One decision: its planning status, answer, alternatives, and guidance.
+ * Stage pages show the guidance compactly after the answer. One question at a
+ * time (guided) shows all of it before the answer, with the earlier answers it
+ * builds on in full, then the answer, then its planning status.
+ */
+function buildQuestionCard(question, promptsById, { guided = false } = {}) {
   const blocked = Logic.blockedDependencies(question, state.answers).length > 0;
-  const card = element("article", `question-card ${blocked ? "question-locked" : ""}`);
+  const card = element("article", `question-card${blocked ? " question-locked" : ""}${guided ? " guided-card" : ""}`);
   card.dataset.questionId = question.question_id;
+  if (guided) card.dataset.guided = "true";
   const heading = element("h3", "", question.prompt);
   const description = element("p", "question-meta", [question.definition, question.purpose].filter(Boolean).join(" "));
 
@@ -1390,23 +1561,21 @@ function buildQuestionCard(question, promptsById) {
   textarea.value = state.answers[question.question_id] || "";
   textarea.disabled = blocked;
   textarea.maxLength = LIMITS.answer;
-  textarea.placeholder = "Capture your thoughts…";
+  textarea.placeholder = VOICE_FIRST ? "Tap here and speak with your keyboard’s microphone, or type…" : "Capture your thoughts…";
+  textarea.spellcheck = true;
+  textarea.setAttribute("autocapitalize", "sentences");
   textarea.setAttribute("aria-label", question.prompt);
+  // Only stores what arrives: the field is never rewritten while it is written in (or spoken into).
   textarea.addEventListener("input", () => {
     updateAnswer(question, textarea.value);
     decision.value = Logic.effectiveState(question, state.question_states).certainty;
     fitTextarea(textarea);
   });
 
-  const context = questionContext(question, promptsById);
-  card.append(heading, description);
-  if (context) card.append(context);
-  card.append(controls, statusHelp, textarea);
   const tools = element("div", "answer-tools");
-  const expand = element("button", "text-button expand-answer", "⤢ Write in full screen");
-  expand.type = "button";
+  const expand = answerEditorButton(guided);
   expand.disabled = blocked;
-  expand.addEventListener("click", () => openAnswerEditor(question, { textarea, decision }));
+  expand.addEventListener("click", () => openAnswerEditor(question, { textarea, decision, opener: expand, round: guided }));
   tools.append(expand);
   if (question.template) {
     const worksheet = element("button", "text-button worksheet-button", "Insert worksheet");
@@ -1420,11 +1589,26 @@ function buildQuestionCard(question, promptsById) {
     });
     tools.append(worksheet);
   }
-  card.append(tools);
-  card.append(comparisonPanel(question, blocked, card));
-  if (blocked) {
-    card.append(element("p", "question-dependencies", "Answer the prerequisite questions before developing this decision."));
+  const context = questionContext(question, promptsById, { full: guided });
+  const lockedNote = blocked
+    ? element("p", "question-dependencies", "Answer the prerequisite questions before developing this decision.")
+    : null;
+
+  if (guided) {
+    const answerLabel = element("label", "answer-label", "Your answer");
+    textarea.id = "focus-answer";
+    answerLabel.htmlFor = textarea.id;
+    card.append(element("p", "guided-label", question.label), heading, description);
+    if (lockedNote) card.append(lockedNote);
+    if (context) card.append(context);
+    card.append(questionGuide(question), answerLabel, textarea, tools, controls, statusHelp, comparisonPanel(question, blocked, card));
+    return { card, textarea };
   }
+
+  card.append(heading, description);
+  if (context) card.append(context);
+  card.append(controls, statusHelp, textarea, tools, comparisonPanel(question, blocked, card));
+  if (lockedNote) card.append(lockedNote);
   if (question.guidance) card.append(element("p", "question-hint", question.guidance));
   card.append(answerHelp(question));
   if (question.affects) card.append(element("p", "question-affects", `This connects to: ${question.affects}`));
@@ -1434,7 +1618,7 @@ function buildQuestionCard(question, promptsById) {
 /* Redraw one question card in place (after alternatives are added, swapped, or removed). */
 function refreshQuestionCard(question, card) {
   const promptsById = new Map(questionBank.map((item) => [item.question_id, item.prompt]));
-  const fresh = buildQuestionCard(question, promptsById).card;
+  const fresh = buildQuestionCard(question, promptsById, { guided: card.dataset.guided === "true" }).card;
   card.replaceWith(fresh);
   if (!AUTO_SIZING) fresh.querySelectorAll("textarea").forEach(fitTextarea);
   return fresh;
@@ -2294,13 +2478,20 @@ function renderFocus() {
   }
   host.append(kicker);
   const promptsById = new Map(questionBank.map((item) => [item.question_id, item.prompt]));
-  const { card } = buildQuestionCard(question, promptsById);
+  const { card } = buildQuestionCard(question, promptsById, { guided: true });
   host.append(card);
   if (!AUTO_SIZING) card.querySelectorAll("textarea").forEach(fitTextarea);
   updateFocusControls();
 }
 
-/* Progress and the Next button follow what is typed: "Skip for now" until the question has an answer. */
+/* "Skip for now" until the question has an answer; "Finish round" on the last one. */
+function focusNextLabel() {
+  const { index, queue } = focusRound;
+  if (index >= queue.length - 1) return "Finish round";
+  return Logic.answerText(state.answers, queue[index]) ? "Next question →" : "Skip for now →";
+}
+
+/* Progress and the Next buttons (on the page and in the full-screen editor) follow what is written. */
 function updateFocusControls() {
   if (activeStage !== -6 || !focusRound.queue.length || focusRound.finished) return;
   const total = focusRound.queue.length;
@@ -2308,10 +2499,8 @@ function updateFocusControls() {
   $("#focus-progress").textContent = `Question ${index + 1} of ${total} · ${focusSettledCount()} settled`;
   $("#focus-bar").style.width = `${Math.round(((index + 1) / total) * 100)}%`;
   $("#focus-previous").disabled = index === 0;
-  const answered = Boolean(Logic.answerText(state.answers, focusRound.queue[index]));
-  const next = $("#focus-next");
-  if (index === total - 1) next.textContent = "Finish round";
-  else next.textContent = answered ? "Next question →" : "Skip for now →";
+  $("#focus-next").textContent = focusNextLabel();
+  if (editor.active && editor.round) $("#editor-next").textContent = focusNextLabel();
 }
 
 function focusStep(delta) {
@@ -2326,7 +2515,37 @@ function focusStep(delta) {
   target.scrollIntoView({ block: "start" });
   const textarea = $("#focus-card .answer-text");
   // On phones, focusing would raise the keyboard over the question; tapping the field does that.
-  if (textarea && !textarea.disabled && !phoneLayout.matches) textarea.focus({ preventScroll: true });
+  if (textarea && !textarea.disabled && !phoneLayout.matches && !$("#editor-dialog").open) textarea.focus({ preventScroll: true });
+}
+
+/* The round's current question as the full-screen editor sees it: its answer field, decision state, and button. */
+function focusCardView() {
+  const card = $("#focus-card .question-card");
+  if (!card) return null;
+  return {
+    textarea: card.querySelector(".answer-text"),
+    decision: card.querySelector('select[aria-label^="Decision state"]'),
+    opener: card.querySelector(".expand-answer"),
+    round: true,
+  };
+}
+
+/*
+ * "Next question" in the full-screen editor: the round moves on without leaving
+ * it, so a whole round can be spoken or typed in one place. On phones the
+ * keyboard closes, so the next question and its guidance can be read in full;
+ * tapping the writing space brings the keyboard (and its microphone) back.
+ */
+function editorNextQuestion() {
+  if (!editor.active || !editor.round || activeStage !== -6) return;
+  finishEditing({ restoreFocus: false });
+  focusStep(1);
+  const view = focusRound.finished ? null : focusCardView();
+  if (!view || !view.textarea || view.textarea.disabled) {
+    closeEditor();
+    return;
+  }
+  openAnswerEditor(questionById(focusRound.queue[focusRound.index]), { ...view, focusText: !phoneLayout.matches });
 }
 
 function continueFocusRound() {
@@ -2434,7 +2653,8 @@ async function handleNativeBack() {
   }
 }
 
-const editor = { active: false, onInput: null, onClose: null, returnFocus: null };
+// round: the editor was opened from One question at a time, and offers "Next question".
+const editor = { active: false, onInput: null, onClose: null, returnFocus: null, round: false };
 
 function setEditorNote(message, failed = false) {
   const note = $("#editor-note");
@@ -2451,17 +2671,40 @@ function updateEditorCount() {
   $("#editor-count").textContent = label;
 }
 
-/* A full-screen editor for long writing; changes apply as they are typed. */
-function openEditor({ kicker = "", title = "", value = "", maxLength = LIMITS.answer, placeholder = "", onInput, onClose }) {
+/* Whether the editor's guidance panel starts open (the writer's last choice; open at first). */
+function editorGuideOpen() {
+  return readStorage(STORAGE_KEYS.editorGuide) !== "closed";
+}
+
+/*
+ * A full-screen editor for long writing and speaking; changes apply as they
+ * arrive. A question's guidance can sit above the writing space, and in One
+ * question at a time "Next question" moves the round on from here.
+ */
+function openEditor({
+  kicker = "", title = "", value = "", maxLength = LIMITS.answer, placeholder = "", guide = null, round = false,
+  opener = null, focusText = true, onInput, onClose,
+}) {
   const dialog = $("#editor-dialog");
   const textarea = $("#editor-text");
   finishEditing();
   editor.active = true;
   editor.onInput = onInput || null;
   editor.onClose = onClose || null;
-  editor.returnFocus = document.activeElement;
+  editor.returnFocus = opener || document.activeElement;
+  editor.round = round;
   $("#editor-kicker").textContent = kicker;
   $("#editor-title").textContent = title;
+  const guidePanel = $("#editor-guide");
+  guidePanel.hidden = !guide;
+  $("#editor-guide-body").replaceChildren(...(guide ? [guide] : []));
+  if (guide) guidePanel.open = editorGuideOpen();
+  // Each question starts from its top (both scroll when the screen runs short).
+  guidePanel.scrollTop = 0;
+  $(".editor-header").scrollTop = 0;
+  const next = $("#editor-next");
+  next.hidden = !round;
+  if (round) next.textContent = focusNextLabel();
   textarea.maxLength = maxLength;
   textarea.placeholder = placeholder;
   textarea.value = value;
@@ -2469,10 +2712,11 @@ function openEditor({ kicker = "", title = "", value = "", maxLength = LIMITS.an
   updateEditorCount();
   closeDrawer();
   if (!dialog.open) dialog.showModal();
-  textarea.focus();
   // Writing usually continues at the end.
   textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-  textarea.scrollTop = textarea.scrollHeight;
+  if (focusText) textarea.focus();
+  // Show the end of what is written (an empty field shows its hint from the start).
+  textarea.scrollTop = textarea.value ? textarea.scrollHeight : 0;
 }
 
 function onEditorInput() {
@@ -2487,8 +2731,8 @@ function closeEditor() {
   finishEditing();
 }
 
-/* Runs once per editing session: on Done, Back, or Escape (the dialog's close event). */
-function finishEditing() {
+/* Runs once per editing session: on Done, Back, or Escape (the dialog's close event), or Next question. */
+function finishEditing({ restoreFocus = true } = {}) {
   if (!editor.active) return;
   const done = editor.onClose;
   const focus = editor.returnFocus;
@@ -2496,19 +2740,29 @@ function finishEditing() {
   editor.onInput = null;
   editor.onClose = null;
   editor.returnFocus = null;
+  editor.round = false;
   if (done) done();
   // Return to the button that opened the editor (not a text field, which would raise the keyboard).
-  if (focus && focus.isConnected && focus.tagName === "BUTTON") focus.focus({ preventScroll: true });
+  if (restoreFocus && focus && focus.isConnected && focus.tagName === "BUTTON") focus.focus({ preventScroll: true });
 }
 
 function openAnswerEditor(question, view = {}) {
   if (!question) return;
+  const round = Boolean(view.round) && activeStage === -6 && !focusRound.finished
+    && focusRound.queue[focusRound.index] === question.question_id;
+  const stage = stages.find((item) => item.title === question.section);
   openEditor({
-    kicker: question.section,
+    kicker: round
+      ? `${stage ? stage.label : question.section} · Question ${focusRound.index + 1} of ${focusRound.queue.length}`
+      : question.section,
     title: question.prompt,
     value: state.answers[question.question_id] || "",
     maxLength: LIMITS.answer,
-    placeholder: "Capture your thoughts…",
+    placeholder: VOICE_FIRST ? VOICE_HINT : "Capture your thoughts…",
+    guide: questionGuide(question, { meaning: true }),
+    round,
+    opener: view.opener || null,
+    focusText: view.focusText !== false,
     onInput: (value) => {
       updateAnswer(question, value);
       if (view.textarea) view.textarea.value = value;
@@ -2550,7 +2804,7 @@ function openCaptureEditor() {
     title: "What’s on your mind?",
     value: box.value,
     maxLength: box.maxLength > 0 ? box.maxLength : LIMITS.material,
-    placeholder: box.placeholder,
+    placeholder: VOICE_FIRST ? `${box.placeholder} ${VOICE_HINT}` : box.placeholder,
     onInput: (value) => {
       box.value = value;
       journalCapture();
@@ -3844,6 +4098,10 @@ function bindUi() {
   });
   $("#editor-text").addEventListener("input", onEditorInput);
   $("#editor-done").addEventListener("click", closeEditor);
+  $("#editor-next").addEventListener("click", editorNextQuestion);
+  $("#editor-guide").addEventListener("toggle", () => {
+    if (!$("#editor-guide").hidden) writeStorage(STORAGE_KEYS.editorGuide, $("#editor-guide").open ? null : "closed");
+  });
   $("#editor-dialog").addEventListener("close", () => {
     if (!$("#editor-dialog").open) finishEditing();
   });
@@ -3925,6 +4183,9 @@ function bindUi() {
   $("#idea-filter").addEventListener("change", renderIdeas);
   $("#refresh-admin").addEventListener("click", loadAdminProjects);
   $("#text-size-select").addEventListener("change", (event) => applyTextSize(event.target.value));
+  $("#screen-select").addEventListener("change", (event) => applyScreenMode(event.target.value, { remember: true }));
+  // A screen wake lock refused earlier (or dropped by the browser) is asked for again on the next tap.
+  document.addEventListener("pointerdown", () => holdScreenOn(), { passive: true });
   $("#theme-select").addEventListener("change", (event) => {
     state.theme = event.target.value;
     applyTheme();
@@ -3969,6 +4230,7 @@ function bindUi() {
   // Save at once when the page is hidden, closed, or frozen (switching apps, closing the tab).
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flushPendingSave();
+    else holdScreenOn();
   });
   window.addEventListener("pagehide", () => {
     flushPendingSave();
@@ -4017,6 +4279,8 @@ async function initialize() {
   applySystemColors(Logic.THEMES.includes(storedTheme) ? storedTheme : "dark");
   applyTextSize(readStorage(STORAGE_KEYS.textSize));
   if (Native.isNative) setupNativeShell();
+  applyVoiceFirst();
+  applyScreenMode();
   bindUi();
   setStatus("Loading project…", "pending");
   const { mode, config } = await detectMode();

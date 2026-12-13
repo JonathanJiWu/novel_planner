@@ -280,6 +280,94 @@ test("one question at a time works through open decisions in order, and finishes
   await context.close();
 });
 
+test("one question at a time shows each question in full, and the full-screen editor carries the round on", async () => {
+  const { context, page } = await open();
+  const voice = `Mara tells it, years later.\n\n${"She is honest about the storm and silent about the letter. ".repeat(5).trim()}`;
+  const project = settledProject(["point_of_view", "style_charter"]);
+  project.answers.narrative_voice = voice;
+  await seedProject(page, project);
+  await page.click("#focus-button");
+  assert.equal(await page.textContent("#focus-progress"), "Question 1 of 2 · 0 settled");
+  const focusCard = page.locator("#focus-card .question-card");
+  assert.equal(await focusCard.getAttribute("data-question-id"), "point_of_view");
+  const question = QUESTIONS.find((item) => item.question_id === "point_of_view");
+
+  // What the question is, every hint about it, and what it builds on: all shown, none of it folded away or cut short.
+  assert.equal(await focusCard.locator(".guided-label").textContent(), question.label);
+  assert.equal(await focusCard.locator("h3").textContent(), question.prompt);
+  assert.equal(await focusCard.locator(".question-meta").textContent(), `${question.definition} ${question.purpose}`);
+  const guide = await focusCard.locator(".question-guide .guide-item").evaluateAll((items) => items.map((item) => ({
+    label: item.querySelector("dt").textContent,
+    text: item.querySelector("dd").textContent,
+    points: [...item.querySelectorAll("li")].map((point) => point.textContent),
+  })));
+  assert.deepEqual(guide.map((item) => item.label), [
+    "How to approach it", "Points to cover", "A strong answer", "A common weak answer", "Example", "This connects to",
+  ]);
+  assert.equal(guide[0].text, question.guidance);
+  assert.deepEqual(guide[1].points, [
+    "Viewpoint character(s)", "Narrative distance (close / middle / distant)", "When a viewpoint switch is allowed", "What each viewpoint may know",
+  ]);
+  assert.deepEqual(guide.slice(2).map((item) => item.text), [question.strong, question.weak, question.examples, question.affects]);
+  assert.equal(await focusCard.locator(".question-guide").isVisible(), true);
+  assert.equal(await focusCard.locator(".answer-help, .question-hint").count(), 0, "nothing is hidden behind a fold");
+  assert.equal(await focusCard.locator(".question-context").evaluate((details) => details.open), true);
+  assert.equal(await focusCard.locator(".context-answer").textContent(), voice, "the earlier answer is shown in full");
+  assert.equal(await focusCard.locator(".context-answer").evaluate((span) => getComputedStyle(span).whiteSpace), "pre-wrap");
+  const order = await focusCard.evaluate((element) => [".question-guide", ".answer-text", ".answer-controls", ".alternatives"]
+    .map((selector) => element.querySelector(selector).getBoundingClientRect().top));
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "guidance, then the answer, then its status and alternatives");
+  assert.equal(await page.textContent('label[for="focus-answer"]'), "Your answer");
+
+  // The full-screen editor shows the whole question and its guidance, and "Next question" moves the round on from there.
+  await focusCard.locator(".expand-answer").click();
+  await page.waitForSelector("#editor-dialog[open]");
+  assert.equal(await page.textContent("#editor-kicker"), "Tone, voice & style · Question 1 of 2");
+  assert.equal(await page.textContent("#editor-title"), question.prompt);
+  assert.equal(await page.$eval("#editor-title", (title) => title.scrollHeight <= title.clientHeight + 1), true, "the question is not cut short");
+  assert.equal(await page.$eval("#editor-guide", (details) => details.open), true);
+  assert.deepEqual(await page.locator("#editor-guide dt").allTextContents(), [
+    "What this means", "Why it matters", "How to approach it", "Points to cover", "A strong answer", "A common weak answer", "Example",
+    "This connects to",
+  ]);
+  assert.equal(await page.textContent("#editor-next"), "Skip for now →");
+  await page.keyboard.type("Close third person on Mara; one viewpoint per scene.");
+  assert.equal(await page.textContent("#editor-next"), "Next question →");
+  assert.equal(await focusCard.locator(".answer-text").inputValue(), "Close third person on Mara; one viewpoint per scene.");
+  await page.click("#editor-guide summary");
+  await page.click("#editor-next");
+  assert.equal(await page.textContent("#editor-kicker"), "Tone, voice & style · Question 2 of 2");
+  assert.equal(await page.textContent("#editor-title"), QUESTIONS.find((item) => item.question_id === "style_charter").prompt);
+  assert.equal(await page.inputValue("#editor-text"), "");
+  assert.equal(await page.$eval("#editor-guide", (details) => details.open), false, "folding the guidance away is remembered");
+  assert.equal(await page.textContent("#editor-next"), "Finish round");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "editor-text", "typing carries straight on");
+  assert.equal(await page.textContent("#focus-progress"), "Question 2 of 2 · 0 settled");
+  await page.keyboard.type("Short sentences under pressure.");
+  assert.equal(await focusCard.locator(".answer-text").inputValue(), "Short sentences under pressure.");
+  await page.click("#editor-guide summary");
+  await page.click("#editor-next");
+  await page.waitForSelector("#editor-dialog", { state: "hidden" });
+  assert.equal(await page.isVisible("#focus-done"), true);
+  assert.match(await page.textContent("#focus-done-text"), /^You went through 2 questions: 0 are settled for now\./);
+
+  await waitForSaved(page);
+  await page.reload();
+  await waitForSaved(page);
+  await page.click("#stage-nav .nav-item >> nth=3");
+  assert.equal(await answerField(page, "point_of_view").inputValue(), "Close third person on Mara; one viewpoint per scene.");
+  assert.equal(await answerField(page, "style_charter").inputValue(), "Short sentences under pressure.");
+  assert.equal(await card(page, "point_of_view").locator(".question-hint").textContent(), question.guidance, "stage pages keep the compact card");
+  await card(page, "point_of_view").locator(".expand-answer").click();
+  await page.waitForSelector("#editor-dialog[open]");
+  assert.equal(await page.textContent("#editor-kicker"), question.section);
+  assert.equal(await page.isVisible("#editor-next"), false, "Next question belongs to the round");
+  assert.equal(await page.$eval("#editor-guide", (details) => details.open), true);
+  await page.click("#editor-done");
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});
+
 test("the master blueprint shows the fourteen parts and leads back into the plan", async () => {
   const { context, page } = await open();
   await page.fill("#project-title", "The Keeper");

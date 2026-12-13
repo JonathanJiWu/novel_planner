@@ -57,6 +57,12 @@
             <option value="xlarge">Extra large</option>
           </select>
         </label>
+        <label id="screen-picker" class="theme-picker" for="screen-select">SCREEN
+          <select id="screen-select">
+            <option value="awake">Keep the screen on</option>
+            <option value="auto">Let it turn off as usual</option>
+          </select>
+        </label>
 
         <div class="sidebar-bottom">
           <div class="progress-label"><span>Blueprint progress</span><strong id="progress-value">0%</strong></div>
@@ -369,10 +375,17 @@
           </div>
           <button id="editor-done" class="primary-button" type="button">Done</button>
         </header>
-        <textarea id="editor-text" class="editor-text" spellcheck="true" autocapitalize="sentences"></textarea>
+        <details id="editor-guide" class="editor-guide" hidden>
+          <summary>Guidance for this question</summary>
+          <div id="editor-guide-body" class="editor-guide-body"></div>
+        </details>
+        <textarea id="editor-text" class="editor-text" spellcheck="true" autocapitalize="sentences" aria-labelledby="editor-title"></textarea>
         <footer class="editor-footer">
-          <span id="editor-count"></span>
-          <span id="editor-note" class="editor-note"></span>
+          <div class="editor-status">
+            <span id="editor-count"></span>
+            <span id="editor-note" class="editor-note"></span>
+          </div>
+          <button id="editor-next" class="secondary-button editor-next" type="button" hidden>Next question →</button>
         </footer>
       </div>
     </dialog>

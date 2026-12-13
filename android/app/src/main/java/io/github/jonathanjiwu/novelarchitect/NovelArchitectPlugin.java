@@ -16,6 +16,7 @@ import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResult;
 import androidx.core.view.WindowCompat;
@@ -34,8 +35,9 @@ import java.nio.charset.StandardCharsets;
 /**
  * Native features the web app needs on Android: saving an exported file where the writer chooses
  * (Downloads, Drive, ...), printing the plan through Android's print dialog (which offers Save as
- * PDF), opening account sign-in in the browser, and matching the system bars to the app's theme.
- * Called from web/app.js as window.Capacitor.Plugins.NovelArchitect.
+ * PDF), opening account sign-in in the browser, matching the system bars to the app's theme, and
+ * keeping the screen on while the writer plans. Called from web/app.js as
+ * window.Capacitor.Plugins.NovelArchitect.
  */
 @CapacitorPlugin(name = "NovelArchitect")
 public class NovelArchitectPlugin extends Plugin {
@@ -211,6 +213,28 @@ public class NovelArchitectPlugin extends Plugin {
             controller.setAppearanceLightStatusBars(!dark);
             controller.setAppearanceLightNavigationBars(!dark);
             call.resolve();
+        });
+    }
+
+    /**
+     * Keeps the screen from dimming and locking while the app is in front (writers often think,
+     * read, or dictate without touching the screen). FLAG_KEEP_SCREEN_ON needs no permission and
+     * only applies while this window is visible: the screen turns off as usual once the writer
+     * leaves the app or presses the power button.
+     */
+    @PluginMethod
+    public void keepScreenOn(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        getActivity().runOnUiThread(() -> {
+            Window window = getActivity().getWindow();
+            if (enabled) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            JSObject result = new JSObject();
+            result.put("enabled", enabled);
+            call.resolve(result);
         });
     }
 }

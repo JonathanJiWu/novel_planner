@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium, devices } from "playwright";
-import { launchBrowser, nativeShim, startStaticServer, toastText, waitForSaved } from "./harness.mjs";
+import { launchBrowser, nativeShim, startStaticServer, toastText, waitForSaved, wakeLockShim } from "./harness.mjs";
 
 let server;
 let browser;
@@ -28,9 +28,10 @@ const { defaultBrowserType, ...PHONE } = devices["Pixel 7"];
 const SMALL_PHONE = { ...PHONE, viewport: { width: 360, height: 640 }, screen: { width: 360, height: 640 }, deviceScaleFactor: 2 };
 const { defaultBrowserType: tabletBrowser, ...TABLET } = devices["Galaxy Tab S4 landscape"];
 
-async function openPhone({ device = PHONE, native = false } = {}) {
+async function openPhone({ device = PHONE, native = false, wakeLock = false } = {}) {
   const context = await browser.newContext({ ...device, acceptDownloads: true });
   if (native) await context.addInitScript(nativeShim);
+  if (wakeLock) await context.addInitScript(wakeLockShim);
   const page = await context.newPage();
   page.errors = [];
   page.requests = [];
@@ -302,6 +303,145 @@ test("long answers grow with their text, and the full-screen editor keeps every 
   await context.close();
 });
 
+test("on phones, answering is voice-first: a Speak button, a full-screen space with the guidance, and Next from there", async () => {
+  const { context, page } = await openPhone();
+  assert.equal((await page.textContent("#capture-expand")).trim(), "Speak or type");
+  assert.equal(await page.locator("#capture-expand svg.mic-icon").count(), 1);
+  await fromMenu(page, "#focus-button");
+  const speak = page.locator("#focus-card .voice-answer-main");
+  assert.equal((await speak.textContent()).trim(), "Speak or type your answer");
+  assert.equal(await speak.locator("svg.mic-icon").count(), 1);
+  const [button, field] = [await speak.boundingBox(), await page.locator("#focus-card .answer-text").boundingBox()];
+  assert.ok(button.height >= 48 && Math.abs(button.width - field.width) <= 1, "a full-width button, easy to hit");
+  assert.match(await page.getAttribute("#focus-card .answer-text", "placeholder"), /keyboard’s microphone/);
+  assert.equal(await page.getAttribute("#focus-card .answer-text", "autocapitalize"), "sentences");
+  const first = await page.locator("#focus-card .question-card").getAttribute("data-question-id");
+
+  await speak.click();
+  await page.waitForSelector("#editor-dialog[open]");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "editor-text", "the keyboard comes up, ready for its microphone");
+  assert.match(await page.getAttribute("#editor-text", "placeholder"), /^Tap the microphone on your keyboard to speak\./);
+  assert.equal(await page.$eval("#editor-title", (title) => getComputedStyle(title).webkitLineClamp), "none");
+  assert.equal(await page.$eval("#editor-title", (title) => title.scrollHeight <= title.clientHeight + 1), true);
+  assert.equal(await page.isVisible("#editor-guide-body .question-guide"), true, "the guidance is open above the writing space");
+  assertComfortable(await page.evaluate(measureScreen), "full-screen editor with its guidance");
+  await page.keyboard.type("A keeper who hears the drowned.");
+  assert.equal(await page.textContent("#editor-next"), "Next question →");
+  await page.click("#editor-next");
+  assert.notEqual(await page.locator("#focus-card .question-card").getAttribute("data-question-id"), first);
+  assert.match(await page.textContent("#editor-kicker"), /· Question 2 of \d+$/);
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "editor-text", "the keyboard stays down to read the next question");
+  assert.equal(await page.inputValue("#editor-text"), "");
+  await page.click("#editor-done");
+  await page.waitForSelector("#editor-dialog", { state: "hidden" });
+  await page.click("#focus-previous");
+  assert.equal(await page.locator("#focus-card .answer-text").inputValue(), "A keeper who hears the drowned.");
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});
+
+/*
+ * Voice keyboards (Gboard voice typing and Rambler, Samsung voice input, ...)
+ * show each phrase as an underlined composition while it is recognized and
+ * then commit it; Chromium's IME interface does the same here. Redrawing a
+ * field mid-phrase would end the composition and lose or garble words.
+ */
+test("voice typing streams in uninterrupted, on the card and in full screen, and every word is kept", async () => {
+  const { context, page } = await openPhone();
+  const ime = await context.newCDPSession(page);
+  const speak = async (phrase, committed) => {
+    for (let end = Math.ceil(phrase.length / 2); ; end = phrase.length) {
+      await ime.send("Input.imeSetComposition", { text: phrase.slice(0, end), selectionStart: end, selectionEnd: end });
+      if (end === phrase.length) break;
+    }
+    await page.waitForTimeout(900); // longer than the autosave pause: the project saves mid-phrase
+    const during = await page.evaluate(() => ({ events: [...window.__ime], same: document.activeElement.dataset.watched === "yes" }));
+    await ime.send("Input.insertText", { text: committed });
+    return during;
+  };
+  const watch = (selector) => page.$eval(selector, (element) => {
+    element.dataset.watched = "yes";
+    window.__ime = [];
+    ["compositionstart", "compositionend"].forEach((type) => element.addEventListener(type, () => window.__ime.push(type)));
+  });
+
+  await fromMenu(page, "#focus-button");
+  const field = page.locator("#focus-card .answer-text");
+  await field.click();
+  await watch("#focus-card .answer-text");
+  const during = await speak("the keeper hears the drowned", "The keeper hears the drowned.");
+  assert.deepEqual(during, { events: ["compositionstart"], same: true }, "the phrase is still being recognized in the same field");
+  assert.deepEqual(await page.evaluate(() => window.__ime), ["compositionstart", "compositionend"]);
+  assert.equal(await field.inputValue(), "The keeper hears the drowned.");
+  assert.equal(await page.textContent("#focus-next"), "Next question →", "the round follows what was said");
+
+  await page.click("#focus-card .voice-answer-main");
+  await page.waitForSelector("#editor-dialog[open]");
+  await watch("#editor-text");
+  const inEditor = await speak(" every night they ask", " Every night they ask for a name.");
+  assert.deepEqual(inEditor, { events: ["compositionstart"], same: true });
+  const said = "The keeper hears the drowned. Every night they ask for a name.";
+  assert.equal(await page.inputValue("#editor-text"), said);
+  assert.equal(await field.inputValue(), said, "the card follows the full-screen space");
+  await page.click("#editor-done");
+
+  await waitForSaved(page);
+  await page.reload();
+  await waitForSaved(page);
+  await fromMenu(page, "#focus-button");
+  assert.equal(await page.locator("#focus-card .answer-text").inputValue(), said);
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});
+
+test("in the browser, phones keep the screen on while the planner is open, until the writer turns that off", async () => {
+  const { context, page } = await openPhone({ wakeLock: true });
+  const lock = () => page.evaluate(() => ({ held: window.__wakeLock.held, log: [...window.__wakeLock.log] }));
+  const setVisibility = (state) => page.evaluate((value) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, state);
+  assert.deepEqual(await lock(), { held: true, log: ["request:screen"] });
+
+  // Browsers drop the lock whenever the page is hidden; it is taken again on return.
+  await setVisibility("hidden");
+  await page.evaluate(() => window.__wakeLock.drop());
+  await setVisibility("visible");
+  await page.waitForFunction(() => window.__wakeLock.held);
+  // Refused for now (battery saver): asked again on the next tap, without errors.
+  await page.evaluate(() => {
+    window.__wakeLock.refuse(true);
+    window.__wakeLock.drop();
+  });
+  await page.mouse.click(200, 300);
+  assert.equal((await lock()).held, false);
+  await page.evaluate(() => window.__wakeLock.refuse(false));
+  await page.mouse.click(200, 300);
+  await page.waitForFunction(() => window.__wakeLock.held);
+
+  await page.click("#menu-button");
+  assert.equal(await page.inputValue("#screen-select"), "awake");
+  await page.selectOption("#screen-select", "auto");
+  assert.deepEqual(await lock(), { held: false, log: ["request:screen", "release", "request:screen", "release", "request:screen", "request:screen", "release"] });
+  await page.mouse.click(200, 300);
+  assert.equal((await lock()).log.length, 7, "no new request once it is off");
+  await page.reload();
+  await waitForSaved(page);
+  assert.equal(await page.inputValue("#screen-select"), "auto", "the choice is remembered on this device");
+  assert.deepEqual(await lock(), { held: false, log: [] });
+  assert.deepEqual(page.errors, []);
+  await context.close();
+
+  // On a computer the screen turns off as usual unless the writer asks otherwise.
+  const desktop = await openPhone({ device: { viewport: { width: 1280, height: 800 } }, wakeLock: true });
+  assert.equal(await desktop.page.inputValue("#screen-select"), "auto");
+  assert.deepEqual(await desktop.page.evaluate(() => window.__wakeLock.log), []);
+  assert.equal((await desktop.page.textContent("#capture-expand")).trim(), "⤢ Full screen", "computers keep the plain button");
+  await desktop.page.selectOption("#screen-select", "awake");
+  await desktop.page.waitForFunction(() => window.__wakeLock.held);
+  await desktop.context.close();
+});
+
 test("ideas can be edited at full length, and an idea still being typed survives a reload", async () => {
   const { context, page } = await openPhone();
   await page.fill("#idea-text", "First version of the idea");
@@ -484,6 +624,21 @@ test("in the Android app: no server, device wording, no sign-in prompts, and bar
   await waitForSaved(page);
   await page.waitForTimeout(300);
   assert.equal(await page.isVisible("#account-prompt"), false, "the app does not prompt for profiles");
+  assert.deepEqual(page.errors, []);
+  await context.close();
+});
+
+test("the Android app keeps the screen on while it is open, with no permission to ask for, until turned off", async () => {
+  const { context, page } = await openPhone({ native: true });
+  assert.deepEqual(await nativeCalls(page, "keepScreenOn"), [{ name: "keepScreenOn", options: { enabled: true } }]);
+  await page.click("#menu-button");
+  assert.equal(await page.isVisible("#screen-select"), true);
+  assert.equal(await page.inputValue("#screen-select"), "awake");
+  await page.selectOption("#screen-select", "auto");
+  assert.deepEqual((await nativeCalls(page, "keepScreenOn")).map((call) => call.options.enabled), [true, false]);
+  await page.reload();
+  await waitForSaved(page);
+  assert.deepEqual(await nativeCalls(page, "keepScreenOn"), [{ name: "keepScreenOn", options: { enabled: false } }]);
   assert.deepEqual(page.errors, []);
   await context.close();
 });

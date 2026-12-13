@@ -264,7 +264,57 @@ export function nativeShim() {
           record("openExternal", options);
           return Promise.resolve();
         },
+        keepScreenOn(options) {
+          record("keepScreenOn", options);
+          return Promise.resolve({ enabled: Boolean(options && options.enabled) });
+        },
       },
     },
   };
+}
+
+/*
+ * Stands in for the browser's Screen Wake Lock API (navigator.wakeLock), which
+ * headless browsers do not grant: records requests and releases, and lets a
+ * test refuse requests or have the browser drop the lock (as it does when the
+ * page is hidden).
+ */
+export function wakeLockShim() {
+  const log = [];
+  let active = null;
+  let refuse = false;
+  window.__wakeLock = {
+    log,
+    get held() {
+      return Boolean(active && !active.released);
+    },
+    refuse(value) {
+      refuse = Boolean(value);
+    },
+    drop() {
+      if (active && !active.released) active.release();
+    },
+  };
+  Object.defineProperty(navigator, "wakeLock", {
+    configurable: true,
+    value: {
+      request(type) {
+        log.push(`request:${type}`);
+        if (refuse) return Promise.reject(new DOMException("Refused while testing.", "NotAllowedError"));
+        const sentinel = new EventTarget();
+        sentinel.type = type;
+        sentinel.released = false;
+        sentinel.release = () => {
+          if (!sentinel.released) {
+            sentinel.released = true;
+            log.push("release");
+            sentinel.dispatchEvent(new Event("release"));
+          }
+          return Promise.resolve();
+        };
+        active = sentinel;
+        return Promise.resolve(sentinel);
+      },
+    },
+  });
 }

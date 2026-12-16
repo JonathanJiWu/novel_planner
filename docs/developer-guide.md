@@ -8,6 +8,7 @@ Everything technical about Novel Architect: the ways it can run, setting up acco
 - [The Android app](#the-android-app) and [building it yourself](#build-the-android-app-yourself)
 - [Generate a plan from the command line](#generate-a-plan-from-the-command-line)
 - [Test](#test)
+- [README screenshots](#readme-screenshots)
 - [Project structure](#project-structure)
 - [The planning method](#the-planning-method)
 
@@ -176,6 +177,12 @@ The end-to-end suite starts real servers (local, account-based, and the static P
 
 `tests/test_supabase_schema.py` applies the Supabase schema to a real PostgreSQL database when `NOVEL_PLANNER_TEST_POSTGRES_DSN` is set (CI provides one).
 
+## README screenshots
+
+The pictures in the README (`docs/images/`) are made by `npm run screenshots`. It serves the static build with accounts off, so it never reaches the live Supabase project, and loads an original sample novel, *The Salt Archive* ([`sample-novel.mjs`](../scripts/readme-screenshots/sample-novel.mjs)). It then takes the screenshots in Chromium, frames them ([`capture.mjs`](../scripts/readme-screenshots/capture.mjs)), and compresses them ([`compress.py`](../scripts/readme-screenshots/compress.py)). The top image comes in a light and a dark version, and the README shows the one that matches the reader's GitHub theme.
+
+Run it after visible changes to the app, look over the images, and commit the ones that changed. It needs Playwright's Chromium (as for the browser tests) and Python with Pillow, which comes with `requirements.txt`; set `PYTHON` if your interpreter is not `python3`.
+
 ## Project structure
 
 - [`novel_architect.py`](../novel_architect.py): planning model, question catalog, and command-line application
@@ -191,6 +198,8 @@ The end-to-end suite starts real servers (local, account-based, and the static P
 - [`web/`](../web/): browser application (`app.js`, `planner-logic.js`, `styles.css`) and static data; also the Android app's content. [`web/supabase-config.json`](../web/supabase-config.json) turns on accounts; [`web/vendor/`](../web/vendor/) holds the Supabase client library
 - [`android/`](../android/), [`capacitor.config.json`](../capacitor.config.json): the Android app (Capacitor project); [`releases/`](../releases/): the built APK
 - [`scripts/android-assets.mjs`](../scripts/android-assets.mjs): generates the Android icons and splash screen
+- [`scripts/readme-screenshots/`](../scripts/readme-screenshots/): makes the README screenshots in [`docs/images/`](images/)
+- [`docs/`](./): this guide and the README images
 - [`fonts/`](../fonts/): DejaVu Sans for PDF exports (see `fonts/LICENSE-DejaVu.txt`)
 - [`tests/`](../tests/): Python tests; [`tests/js/`](../tests/js/) and [`tests/e2e/`](../tests/e2e/): browser tests
 

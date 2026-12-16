@@ -8,7 +8,8 @@
     "test:e2e": "node --test --test-concurrency=1 \"tests/e2e/*.test.mjs\"",
     "test": "npm run test:js && npm run test:e2e",
     "android:sync": "cap sync android",
-    "android:assets": "node scripts/android-assets.mjs"
+    "android:assets": "node scripts/android-assets.mjs",
+    "screenshots": "node scripts/readme-screenshots/capture.mjs"
   },
   "devDependencies": {
     "@capacitor/cli": "8.6.0",

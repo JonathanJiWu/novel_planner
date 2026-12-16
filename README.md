@@ -78,7 +78,7 @@ Everything you decide is gathered into a fourteen-part blueprint: premise, chara
 Pick the look you like: Dark, Bright or Parchment (left to right below). You can also make the text larger.
 
 <p align="center">
-  <img src="docs/images/themes.png" width="780" alt="Three phones showing the idea inbox in the Dark, Bright and Parchment looks.">
+  <img src="docs/images/themes.png" width="780" alt="Three phones showing the Master Blueprint of The Salt Archive in the Dark, Bright and Parchment looks.">
 </p>
 
 ## Your work is safe

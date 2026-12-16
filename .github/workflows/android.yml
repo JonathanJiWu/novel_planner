@@ -2,8 +2,8 @@ name: Android app
 
 # Builds the Android app (Capacitor wrapper around web/) whenever the web app or
 # the Android project changes. The debug APK is uploaded as a build artifact.
-# With the signing secrets set (see README, "Android app"), a signed release APK
-# is built and uploaded too.
+# With the signing secrets set (see docs/developer-guide.md, "Build the Android
+# app yourself"), a signed release APK is built and uploaded too.
 
 on:
   push:
